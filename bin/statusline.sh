@@ -3,7 +3,7 @@
 #
 # The plugin draws the line itself (the fields you chose with /plugin configure
 # or /vitals line ...) and writes it per session to $TMPDIR/vitals/<session>.line.
-# This script only prints that file. Before the plugin has written it (the first
+# An empty file means line off. Before the plugin has written it (the first
 # moment of a session, or with the plugin off) it prints a short line from the
 # status line JSON Claude Code hands it: model, limits and context.
 # It sends nothing anywhere.
@@ -17,9 +17,27 @@ input="$(cat)"
 session="$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_.-]*\)".*/\1/p' | head -1)"
 dir="${TMPDIR:-/tmp}"
 dir="${dir%/}/vitals"
-if [ -n "$session" ] && [ -s "$dir/$session.line" ]; then
-  cat "$dir/$session.line"
-  exit 0
+# Open without following links and check the descriptor itself. Bound the read
+# even if the file grows, and filter Unicode controls on both output paths.
+print_line() {
+  perl -MFcntl=O_RDONLY,O_NONBLOCK,O_NOFOLLOW -MEncode=decode,encode,FB_CROAK -e '
+    my $fh = *STDIN;
+    if (@ARGV) {
+      sysopen($fh, $ARGV[0], O_RDONLY | O_NONBLOCK | O_NOFOLLOW) or exit 1;
+      exit 1 unless -f $fh;
+    }
+    my $n = read($fh, my $bytes, 4097);
+    exit 1 unless defined $n && $n <= 4096;
+    my $line = eval { decode("UTF-8", $bytes, FB_CROAK) };
+    exit 1 unless defined $line;
+    $line =~ s/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]//g;
+    print encode("UTF-8", $line);
+  ' "$@" 2>/dev/null
+}
+
+file="$dir/$session.line"
+if [ -n "$session" ] && [ ! -L "$dir" ] && [ ! -L "$file" ] && [ -f "$file" ]; then
+  print_line "$file" && exit 0
 fi
 
 # Fallback: the plugin has not written this session's line yet. The account's
@@ -35,4 +53,4 @@ printf '%s' "$input" | jq -r --argjson now "$(date +%s)" '
     (.rate_limits.five_hour | win("5h")),
     (.rate_limits.seven_day | win("7d")),
     (.context_window.used_percentage | if type == "number" then "ctx " + pct else empty end)
-  ] | map(select(. != null and . != "")) | join(" · ")' 2>/dev/null || true
+  ] | map(select(. != null and . != "")) | join(" · ")' 2>/dev/null | print_line || true

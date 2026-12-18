@@ -117,7 +117,8 @@ test('cache costs: read while warm, write at 1.25x (5m) or 2x (1h) once cold', (
   const p = priceOf('claude-opus-5-5')!
   expect(writeRate(p, '5m')).toBe(5)
   expect(writeRate(p, '1h')).toBe(8)
-  close(warmUsd(p, 301_000), 0.0602)
+  close(warmUsd(p, 150_000), 0.03)
+  close(coldUsd(p, 150_000, '1h'), 1.20)
   close(coldUsd(p, 301_000, '1h'), 2.408)
   close(coldUsd(p, 301_000, '5m'), 1.505)
   expect(warmUsd(null, 1)).toBe(null)

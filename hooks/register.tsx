@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { CommandRunInput, EngineInterface, Register, RenderChildren } from 'claude-code'
+import type { CommandRunInput, EngineInterface, Register, RenderChildren, SessionMeasureInput } from 'claude-code'
 
 import { meterApi, setLatest, shareOf } from './share'
 import type { AlfredSend, CacheFacts, ContextInfo, EngineCache, KeepWarm, Layout, Limit, PaneTab, RepoPrefs, Stats, TimelineEntry, Who } from '../types'
@@ -14,7 +14,7 @@ import {
 import type { Field, LineData, ResetStyle } from './fields'
 import {
   COLD_WRITE_MIN, COLD_WRITE_SHARE, GUARD_MIN_TOKENS, LIMIT_NAME, TONE, TTL_MS, WARM_FOR_MS, WARM_LEAD_MS,
-  dur, effortLabel, limitTone, modelName, pct, pctDown, priceOf, requestUsd, resetIn, sortLimits, tok, usd, viewOf, warmUsd, writeRate,
+  dur, effortLabel, limitTone, modelName, pct, pctDown, priceOf, requestUsd, resetIn, sortLimits, tok, usd, viewOf, writeRate,
 } from './cache'
 import type { CacheView, Ttl } from './cache'
 
@@ -28,6 +28,7 @@ const PANE = 'vitals'
 const TITLE = 'Vitals'
 /** How often the band redraws, so the countdown and the warm-to-cold flip stay current. */
 const TICK_MS = 15_000
+const MAX_PING_ATTEMPTS = 3
 const ARGS = '[now|context|cost|timeline|settings] | account [name|reset] | compact | autocompact [on|off] | [warm|guard] [on|off] | [warm|guard] repo [on|off|reset] | [band|line] [show|hide|set|reset] [fields] | line [on|off|auto] | fields'
 /** The fork Keep Warm sends: the session's own prefix plus this, so the reply stays one word. */
 const PING = 'Cache keep-alive ping from the Vitals plugin. Reply with the single word OK and nothing else.'
@@ -117,8 +118,21 @@ type Settings = {
   /** The compact hint: on or off, and the context share from which a cold cache makes it worth it. */
   compact: { on: boolean; coldAt: number }
 }
-/** What the module keeps between calls in this load: what is pinned and written, Alfred's last send, tools run this turn. */
-type Mem = { pinned: string | undefined; written: string | undefined; lineFile: string | null; alfredAt: number; token: string | null; tools: number; compactPending: boolean }
+/**
+ * What the module keeps between calls in this load: what is pinned and written (and when the file was
+ * last seen), Alfred's last send, tools run this turn, and the cold send the person was already told about.
+ */
+type Mem = {
+  pinned: string | undefined
+  written?: { path: string; text: string; checkedAt: number }
+  lineDir?: string
+  alfredAt: number
+  token: string | null
+  tools: number
+  compactPending: boolean
+  /** The session and last request a held cold send followed: its resend goes through. */
+  acked: string | null
+}
 /** Keep Warm's one ping in flight, so ticks never overlap one. */
 type PingRun = { busy: boolean }
 
@@ -146,10 +160,13 @@ const guardModeOf = (on: boolean | null, cfg: Settings): GuardMode =>
 const nameOf = (v: CacheView): string => v.price?.name ?? modelName(v.model) ?? v.model ?? 'Unknown model'
 
 /** Everything the band, the pane and the guard read, at one moment. */
-async function snapshot($: EngineInterface, cfg: Settings) {
+async function snapshot($: EngineInterface, cfg: Settings, measurement?: SessionMeasureInput) {
   const ls = await read($, limits)
   const eng = await read($, engine)
-  const ttl = resolveTtl(cfg.ttl, ls, eng.ttl)
+  const usage = measurement ?? await $.session.usage().catch(() => null)
+  const live = usage?.context ?? { window: 0 }
+  const cache = cfg.ttl === 'auto' ? usage?.promptCache : undefined
+  const ttl = resolveTtl(cfg.ttl, ls, cache?.ttl ?? eng.ttl)
   const now = await $.clock.now()
   const w = await read($, warm)
   const r = await read($, repo)
@@ -158,22 +175,23 @@ async function snapshot($: EngineInterface, cfg: Settings) {
   // A model switched to since the last request has no cache of this context:
   // the next message writes all of it, on the new model's price.
   const switched = f && eng.switchedTo && eng.switchedTo !== f.model ? eng.switchedTo : null
-  const base = viewOf(switched && f ? { ...f, model: switched } : f, now, ttl)
+  const base = viewOf(switched && f ? { ...f, model: switched } : f, now, ttl, switched ? undefined : cache)
   let view: CacheView = switched && base.state !== 'none' ? { ...base, state: 'cold', leftMs: 0 } : base
   const st = await read($, stats)
   const me = await followRename($, await read($, who))
-  const live = await liveContext($)
   const wasCompacted = await read($, compacted)
   const info = await read($, ctxinfo)
   // After a compaction, or a session that has replied but lost when, the cache holds nothing of this context:
   // it is cold, only how long it has been idle is unknown. Right after a compaction the engine has no live
   // count until the next reply, so the /context estimate stands in.
-  const tokens = live.tokens || info?.total || 0
+  const tokens = live.tokens || info?.total || cache?.recacheTokens || 0
   const since = await read($, resumed)
-  if (view.state === 'none' && !wasCompacted && since && tokens) {
-    // Vitals joined a session that was already talking: the transcript's last write is when its last request went.
+  if (view.state === 'none' && !wasCompacted && (cache || since) && tokens) {
+    // A live cache can be available even when Vitals joined after the last reply.
+    const lastAt = cache?.expiresAt != null ? cache.expiresAt - TTL_MS[ttl] : since ?? now
     const model = me.model ?? st.last?.model ?? (await $.session.model().catch(() => null))
-    view = viewOf({ lastAt: since, ctx: tokens, window: live.window || info?.window || 0, model, effort: me.effort }, now, ttl)
+    view = viewOf({ lastAt: Math.max(1, lastAt), ctx: tokens, window: live.window || info?.window || 0, model, effort: me.effort }, now, ttl, cache)
+    if (!since && !cache?.expiresAt && view.state === 'cold') view.why = 'unknown'
   }
   if (view.state === 'none' && (wasCompacted || st.requests > 0) && tokens) {
     const model = me.model ?? st.last?.model ?? (await $.session.model().catch(() => null))
@@ -182,7 +200,7 @@ async function snapshot($: EngineInterface, cfg: Settings) {
   }
   const facts4 = { context: live, autoOn: info?.autoOn ?? null, threshold: info?.threshold ?? null }
   return {
-    ls, ttl, now, w, view, switched, live, info,
+    ls, ttl, now, w, view, switched, live, info, cache, facts: f, since,
     advice: cfg.compact.on ? adviceOf(view, facts4, cfg.compact.coldAt) : null,
     share: sharePct(view, facts4),
     autoAt: autoPct(facts4),
@@ -201,22 +219,13 @@ async function snapshot($: EngineInterface, cfg: Settings) {
 
 type Snapshot = Awaited<ReturnType<typeof snapshot>>
 
-/** The live context window as the engine has it; empty where it cannot say. */
-async function liveContext($: EngineInterface): Promise<LineData['context']> {
-  try {
-    return (await $.session.usage()).context
-  } catch {
-    return { window: 0 }
-  }
-}
-
 /** The fields the band and the status line show: chosen with /vitals, else the plugin settings. */
 const bandFields = (s: Snapshot, cfg: Settings): Field[] => fieldsOr(s.layout.band?.join(','), cfg.band)
 const lineFields = (s: Snapshot, cfg: Settings): Field[] => fieldsOr(s.layout.line?.join(','), cfg.line)
 const statusWhere = (s: Snapshot, cfg: Settings): StatusWhere => s.layout.status ?? cfg.status
 
 /** Everything a field reads, from one snapshot. */
-const lineData = (s: Snapshot, cfg: Settings, context: LineData['context']): LineData => {
+const lineData = (s: Snapshot, cfg: Settings): LineData => {
   const inputs = s.st.read + s.st.write + s.st.uncached
   return {
     label: s.who.labelFrom === 'single' ? '' : s.who.label,
@@ -232,7 +241,7 @@ const lineData = (s: Snapshot, cfg: Settings, context: LineData['context']): Lin
     warmOn: s.warmOn,
     requests: s.st.requests,
     hit: s.st.requests > 0 && inputs > 0 ? pctDown(s.st.read, inputs) : null,
-    context,
+    context: s.live,
     advice: s.advice,
     limits: s.ls,
     now: s.now,
@@ -298,26 +307,43 @@ async function hasLineScript($: EngineInterface): Promise<boolean> {
 /**
  * Draws the status line where it is wanted: written for the account's
  * statusLine script (the terminal), and pinned under the prompt only when
- * asked (`on`), since the band above the prompt already shows it.
+ * asked (`on`), since the band above the prompt already shows it. `force`
+ * writes the file even when its text is unchanged. Resolves false only when
+ * the line could not be drawn or its file not written.
  */
-async function refreshLine($: EngineInterface, cfg: Settings, mem: Mem): Promise<void> {
+async function refreshLine($: EngineInterface, cfg: Settings, mem: Mem, measurement?: SessionMeasureInput, force = false): Promise<boolean> {
   try {
-    const s = await snapshot($, cfg)
-    setLatest(shareOf(s, await $.session.id()))
-    const text = lineOf(lineFields(s, cfg), lineData(s, cfg, await liveContext($)))
+    const s = await snapshot($, cfg, measurement)
+    const id = await $.session.id()
+    setLatest(shareOf(s, id))
     const where = statusWhere(s, cfg)
+    // An empty file explicitly silences the script, including its JSON fallback.
+    const text = where === 'off' ? '' : lineOf(lineFields(s, cfg), lineData(s, cfg))
     // auto: the terminal's statusLine script draws it; the band covers the rest, so nothing is pinned twice.
     const shown = where === 'on' && text ? text : undefined
     if (shown !== mem.pinned) {
       $.ui.status(shown)
       mem.pinned = shown
     }
-    if (mem.lineFile && text !== mem.written) {
-      await $.fs.write(mem.lineFile, text)
-      mem.written = text
+    if (!mem.lineDir || !/^[A-Za-z0-9_.-]+$/.test(id)) return true
+    const path = `${mem.lineDir}/${id}.line`
+    const now = await $.clock.now()
+    const held = mem.written?.path === path && mem.written.text === text ? mem.written : undefined
+    let write = force || !held
+    // The system can clear the temporary folder under a running session: an unchanged
+    // line's file is looked for once a tick and written again when it is gone.
+    if (held && !write && now - held.checkedAt >= TICK_MS) {
+      held.checkedAt = now
+      write = !(await $.fs.exists(path).catch(() => true))
     }
+    if (write) {
+      await $.fs.write(path, text)
+      mem.written = { path, text, checkedAt: now }
+    }
+    return true
   } catch {
     // a status line that fails to draw never holds anything up
+    return false
   }
 }
 
@@ -356,12 +382,50 @@ async function sendAlfred($: EngineInterface, cfg: Settings, mem: Mem, force = f
   }
 }
 
-/** Keeps the fields chosen with /vitals for this account and every session after. */
+/** How many times a record another session keeps changing is read and written again. */
+const PATCH_TRIES = 5
+
+/**
+ * Changes a record other sessions write too: `change` gets the record as it
+ * stands in the store and answers the whole new one, or null to remove it.
+ * Written only while nobody wrote in between, read again on a miss, so a
+ * session never puts back what it read before another session's change.
+ * Resolves the record as written.
+ */
+async function patchStore<T>($: EngineInterface, key: string, change: (held: unknown) => T | null): Promise<T | null> {
+  for (let i = 0; i < PATCH_TRIES; i++) {
+    const held = await $.store.get(key, { isVersioned: true })
+    const next = change(held.value)
+    if (next === null) {
+      if (held.value === undefined) return null
+      if ((await $.store.delete(key, { ifVersion: held.version })).isDeleted) return null
+    } else if ((await $.store.set(key, next, { ifVersion: held.version })).isSet) return next
+  }
+  throw new Error(`${key} kept changing in another session; try again`)
+}
+
+/** A layout as the store keeps it, read back with anything malformed left to the settings. */
+const layoutOf = (stored: unknown): Layout => {
+  const l = (stored ?? {}) as Partial<Layout>
+  return {
+    band: Array.isArray(l.band) ? parseFields(l.band.join(',')).fields : null,
+    line: Array.isArray(l.line) ? parseFields(l.line.join(',')).fields : null,
+    status: l.status === 'auto' || l.status === 'on' || l.status === 'off' ? l.status : null,
+  }
+}
+
+/**
+ * Keeps the fields chosen with /vitals for this account and every session
+ * after. `change` reads the newest stored layout, so a choice made in another
+ * session since this one started stays.
+ */
 async function setLayout($: EngineInterface, change: (l: Layout) => Layout): Promise<Layout> {
-  let next = EMPTY_LAYOUT
-  await update($, layout, l => (next = change(l)))
-  if (next.band === null && next.line === null && next.status === null) await $.store.delete(LAYOUT_KEY)
-  else await $.store.set(LAYOUT_KEY, next)
+  const kept = await patchStore($, LAYOUT_KEY, held => {
+    const next = change(layoutOf(held))
+    return next.band === null && next.line === null && next.status === null ? null : next
+  })
+  const next = kept ?? EMPTY_LAYOUT
+  await update($, layout, () => next)
   $.ui.invalidate('ui.render')
   return next
 }
@@ -509,15 +573,41 @@ async function setRepo($: EngineInterface, field: 'guard' | 'warm', to: boolean 
   const r = await read($, repo)
   if (!r.root) return null
   const now = await $.clock.now()
-  const next: RepoPrefs = { ...r, [field]: to }
-  await update($, repo, () => next)
-  const kept = { ...(next.guard !== null ? { guard: next.guard } : {}), ...(next.warm !== null ? { warm: next.warm } : {}) }
-  if (Object.keys(kept).length > 0) await $.store.set(repoKey(r.root), kept)
-  else await $.store.delete(repoKey(r.root))
+  // Only this field changes: the other one is taken as the newest session left it, not as this one read it at start.
+  const kept = await patchStore($, repoKey(r.root), held => {
+    const h = (held ?? {}) as { guard?: unknown; warm?: unknown }
+    const next = { guard: flag(h.guard), warm: flag(h.warm), [field]: to }
+    const out = { ...(next.guard !== null ? { guard: next.guard } : {}), ...(next.warm !== null ? { warm: next.warm } : {}) }
+    return Object.keys(out).length > 0 ? out : null
+  })
+  await update($, repo, () => ({ root: r.root, guard: flag(kept?.guard), warm: flag(kept?.warm) }))
   if (field === 'guard') await update($, holds, () => null)
   else await update($, warm, w => ({ ...w, on: null, since: to ? Math.max(w.since, now) : w.since, streak: to ? 0 : w.streak }))
   $.ui.invalidate('ui.render')
   return r.root
+}
+
+/** A new expiry opens a new retry budget. The pane and the timer use the same deadline. */
+function pingDelay({ view, now, w, ttl }: Snapshot): number | null {
+  if (view.state !== 'warm' && view.state !== 'soon') return null
+  const attempts = w.attempts?.expiresAt === now + view.leftMs ? w.attempts : undefined
+  if (attempts && attempts.count >= MAX_PING_ATTEMPTS) return null
+  const delay = Math.max(0, view.leftMs - WARM_LEAD_MS[ttl], (attempts?.retryAt ?? 0) - now)
+  return delay < view.leftMs ? delay : null
+}
+
+/** When Keep Warm pings next: in how long, or why it will not (no known last message to count from, or past its window). */
+type PingPlan = { inMs: number } | { none: 'message' | 'window' }
+
+/**
+ * The one rule the pane and the timer both follow. The window counts from the
+ * last message; with none known there is nothing to keep warm for until the
+ * next one. A ping is let go once it would land past the window.
+ */
+function nextPing(s: Snapshot, cfg: Settings): PingPlan {
+  const delay = pingDelay(s)
+  if (delay === null || s.switched || !s.w.since) return { none: 'message' }
+  return s.now + delay - s.w.since > cfg.warmForMs ? { none: 'window' } : { inMs: delay }
 }
 
 /**
@@ -529,13 +619,31 @@ async function setRepo($: EngineInterface, field: 'guard' | 'warm', to: boolean 
  */
 async function keepWarmTick($: EngineInterface, cfg: Settings, run: PingRun): Promise<void> {
   if (run.busy) return
-  const { view, ttl, now, w, warmOn, switched } = await snapshot($, cfg)
-  if (!warmOn || switched || (view.state !== 'warm' && view.state !== 'soon')) return
-  if (view.leftMs > WARM_LEAD_MS[ttl] || now - w.since > cfg.warmForMs) return
+  const s = await snapshot($, cfg)
+  const { view, ttl, now, w, cache } = s
+  const plan = nextPing(s, cfg)
+  if (!s.warmOn || !('inMs' in plan) || plan.inMs !== 0) return
+  const expiresAt = now + view.leftMs
+  // The request this ping keeps warm: a main request that starts meanwhile is newer, and its facts stay.
+  const heldAt = s.facts?.lastAt
+  // The main conversation may have moved on while this tick was reading its state.
+  if (cfg.ttl === 'auto') {
+    const usage = await $.session.usage().catch(() => null)
+    if (!usage) return
+    const fresh = usage.promptCache
+    if (cache && !fresh) return
+    if (fresh && (!fresh.isWarm || fresh.expiresAt !== expiresAt || fresh.ttl !== ttl)) return
+  }
+  const at = await $.clock.now()
+  if (run.busy || at >= expiresAt) return
   run.busy = true
   try {
-    const r = await $.model.fork({ prompt: PING })
-    if (!('usage' in r)) return
+    // Reserve the attempt before the fork. Rejections and zero usage also back off.
+    const count = w.attempts?.expiresAt === expiresAt ? w.attempts.count + 1 : 1
+    const attempts = { expiresAt, count, retryAt: at + 30_000 * 2 ** (count - 1) }
+    await update($, warm, current => ({ ...current, attempts }))
+    const r = await $.model.fork({ prompt: PING }).catch(() => null)
+    if (!r || !('usage' in r)) return
     const u = r.usage
     const prompt = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
     if (prompt === 0) return
@@ -545,14 +653,15 @@ async function keepWarmTick($: EngineInterface, cfg: Settings, run: PingRun): Pr
       ttl,
     )
     const isHit = u.cache_read_input_tokens >= COLD_WRITE_SHARE * prompt
-    if (isHit) await update($, facts, f => (f ? { ...f, lastAt: now } : f))
+    if (isHit) await update($, facts, f => (f && f.lastAt === heldAt ? { ...f, lastAt: at } : f))
     await update($, warm, s => ({
       ...s,
       on: isHit ? s.on : false,
       streak: s.streak + 1,
       pings: s.pings + 1,
-      usd: s.usd + (cost ?? 0),
-      lastPingAt: now,
+      usd: s.usd == null || cost == null ? null : s.usd + cost,
+      attempts: { ...attempts, retryAt: expiresAt },
+      lastPingAt: at,
       missed: s.missed + (isHit ? 0 : 1),
     }))
     if (!isHit) $.ui.toast('Vitals: Keep Warm found the cache already expired and switched itself off.')
@@ -700,14 +809,19 @@ async function fieldsText($: EngineInterface, cfg: Settings): Promise<string> {
 async function layoutCommand($: EngineInterface, cfg: Settings, mem: Mem, which: 'band' | 'line', verb: string, rest: string): Promise<string> {
   const name = which === 'band' ? 'The band' : 'The status line'
   const current = () => snapshot($, cfg).then(s => (which === 'band' ? bandFields(s, cfg) : lineFields(s, cfg)))
-  if (which === 'line' && (verb === 'on' || verb === 'off' || verb === 'auto')) {
-    await setLayout($, l => ({ ...l, status: verb === 'auto' && cfg.status === 'auto' ? null : verb }))
-    await refreshLine($, cfg, mem)
-    return verb === 'on'
+  const isPin = which === 'line' && (verb === 'on' || verb === 'off' || verb === 'auto')
+  // Words after a verb that takes none are a typo: nothing changes.
+  if ((isPin || verb === 'reset') && rest.trim()) return `Usage: /vitals ${which} ${isPin ? 'on|off|auto' : 'reset'}, with nothing after it.`
+  if (isPin) {
+    await setLayout($, l => ({ ...l, status: verb === 'auto' && cfg.status === 'auto' ? null : (verb as StatusWhere) }))
+    // Written even when unchanged: the terminal script's file may be gone.
+    const isWritten = await refreshLine($, cfg, mem, undefined, true)
+    const said = verb === 'on'
       ? 'The status line is pinned under the prompt in every session of this account.'
       : verb === 'off'
-        ? 'The status line is no longer pinned under the prompt (a terminal statusLine script still draws it).'
-        : 'The status line is pinned wherever no terminal statusLine script draws it, the desktop app among them.'
+        ? 'The status line is off, including the terminal script.'
+        : 'Only the terminal statusLine script draws the line. Nothing is pinned.'
+    return isWritten ? said : `${said} The terminal script's file could not be written, so the terminal may still show the old line.`
   }
   if (verb === 'reset') {
     await setLayout($, l => (which === 'band' ? { ...l, band: null } : { ...l, line: null }))
@@ -717,15 +831,20 @@ async function layoutCommand($: EngineInterface, cfg: Settings, mem: Mem, which:
   if (verb === 'show' || verb === 'hide' || verb === 'set') {
     const { fields, unknown } = parseFields(rest)
     if (fields.length === 0) return `Name the fields to ${verb}: ${FIELDS.join(', ')}.${unknown.length ? ` Not a field: ${unknown.join(', ')}.` : ''}`
-    const now = await current()
-    const next =
-      verb === 'set' ? fields : verb === 'show' ? [...now, ...fields.filter(f => !now.includes(f))] : now.filter(f => !fields.includes(f))
-    await setLayout($, l => (which === 'band' ? { ...l, band: next } : { ...l, line: next }))
+    // Shown or hidden over the newest stored list, so another session's choice since is kept.
+    let next: Field[] = []
+    await setLayout($, l => {
+      const now = fieldsOr((which === 'band' ? l.band : l.line)?.join(','), which === 'band' ? cfg.band : cfg.line)
+      next = verb === 'set' ? fields : verb === 'show' ? [...now, ...fields.filter(f => !now.includes(f))] : now.filter(f => !fields.includes(f))
+      if (!next.length) return l
+      return which === 'band' ? { ...l, band: next } : { ...l, line: next }
+    })
+    if (!next.length) return `${name} needs at least one field. Use /vitals ${which} set to replace it.`
     await refreshLine($, cfg, mem)
-    return `${name} shows: ${next.length ? next.join(', ') : 'nothing'}.${unknown.length ? ` Not a field: ${unknown.join(', ')}.` : ''}`
+    return `${name} shows: ${next.join(', ')}.${unknown.length ? ` Not a field: ${unknown.join(', ')}.` : ''}`
   }
   const s = await snapshot($, cfg)
-  const text = which === 'line' ? lineOf(lineFields(s, cfg), lineData(s, cfg, await liveContext($))) : ''
+  const text = which === 'line' ? lineOf(lineFields(s, cfg), lineData(s, cfg)) : ''
   return [
     `${name} shows: ${(await current()).join(', ')}.`,
     ...(which === 'line' ? [`Now: ${text || '(nothing to show yet)'}`, `Pinned under the prompt: ${statusWhere(s, cfg)}.`] : []),
@@ -735,7 +854,7 @@ async function layoutCommand($: EngineInterface, cfg: Settings, mem: Mem, which:
 
 /** `/vitals`: the pane, a tab of it, or one of the switches. */
 async function answerCommand($: EngineInterface, e: CommandRunInput, cfg: Settings, mem: Mem) {
-  const [sub, arg, arg2] = (e.args ?? '').trim().toLowerCase().split(/\s+/)
+  const [sub, arg, arg2, extra] = (e.args ?? '').trim().toLowerCase().split(/\s+/)
   if (sub === 'fields') return { text: await fieldsText($, cfg) }
   if (sub === 'account') {
     const raw = (e.args ?? '').trim().split(/\s+/).slice(1).join(' ').trim()
@@ -748,6 +867,11 @@ async function answerCommand($: EngineInterface, e: CommandRunInput, cfg: Settin
     return { text }
   }
   if (sub === 'compact') {
+    // Compacting cannot be undone, so anything after it is a typo, most likely for autocompact.
+    if (arg !== undefined) {
+      const hint = arg === 'on' || arg === 'off' ? ` To switch auto-compact, use /vitals autocompact ${arg}.` : ''
+      return { text: `Usage: /vitals compact, with nothing after it: it compacts now.${hint} Nothing was compacted.` }
+    }
     // A command holds its turn, and compacting under it is refused: it runs right after, or at the turn's end.
     mem.compactPending = true
     try {
@@ -758,6 +882,13 @@ async function answerCommand($: EngineInterface, e: CommandRunInput, cfg: Settin
       // no timer here: the end of the turn runs it
     }
     return { text: 'Compacting as soon as this command is done.' }
+  }
+  if (sub === 'warm' || sub === 'guard' || sub === 'autocompact') {
+    const repoSwitch = sub !== 'autocompact' && arg === 'repo'
+    const valid = repoSwitch
+      ? !extra && (!arg2 || ['on', 'off', 'reset'].includes(arg2))
+      : !arg2 && (!arg || arg === 'on' || arg === 'off')
+    if (!valid) return { text: `Usage: /vitals ${sub} ${repoSwitch ? 'repo [on|off|reset]' : '[on|off]'}` }
   }
   if (sub === 'autocompact') return { text: await setAutoCompact($, arg === 'on' ? true : arg === 'off' ? false : undefined) }
   const toTab = TABS.find(t => t.id === sub)?.id
@@ -796,7 +927,7 @@ async function answerCommand($: EngineInterface, e: CommandRunInput, cfg: Settin
   const opened = await openPane($)
   if (opened.isPlaced) return { text: 'Vitals is open in the side pane.' }
   const s = await snapshot($, cfg)
-  const line = lineOf(lineFields(s, cfg), lineData(s, cfg, await liveContext($)))
+  const line = lineOf(lineFields(s, cfg), lineData(s, cfg))
   const auto = s.info?.autoOn === false ? 'off' : s.autoAt != null ? `at ${s.autoAt}%` : 'on'
   return {
     text: [
@@ -836,9 +967,7 @@ export const register: Register = (on, options) => {
     },
   }
   const run: PingRun = { busy: false }
-  const mem: Mem = { pinned: undefined, written: undefined, lineFile: null, alfredAt: 0, token: null, tools: 0, compactPending: false }
-  /** The cold send the person was already told about: its resend goes through. */
-  let ackedAt = 0
+  const mem: Mem = { pinned: undefined, alfredAt: 0, token: null, tools: 0, compactPending: false, acked: null }
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
@@ -861,21 +990,20 @@ export const register: Register = (on, options) => {
         const at = await transcriptAt($, e.cwd)
         await update($, resumed, () => at)
       }
+      // Keep Warm's window counts from the last message; known only now, it counts from then.
+      const lastAt = kept?.lastAt ?? (await read($, resumed))
+      if (lastAt) await update($, warm, w => (w.since ? w : { ...w, since: lastAt }))
     }
     void refreshContext($, true)
     const root = repoRoot(await $.session.root())
     const kept = (await $.store.get(repoKey(root))) as { guard?: unknown; warm?: unknown } | undefined
     await update($, repo, () => ({ root, guard: flag(kept?.guard), warm: flag(kept?.warm) }))
     await loadWho($, cfg, e.cwd)
-    const stored = (await $.store.get(LAYOUT_KEY).catch(() => undefined)) as Partial<Layout> | undefined
-    await update($, layout, () => ({
-      band: Array.isArray(stored?.band) ? parseFields(stored.band.join(',')).fields : null,
-      line: Array.isArray(stored?.line) ? parseFields(stored.line.join(',')).fields : null,
-      status: stored?.status === 'auto' || stored?.status === 'on' || stored?.status === 'off' ? stored.status : null,
-    }))
+    const stored = await $.store.get(LAYOUT_KEY).catch(() => undefined)
+    await update($, layout, () => layoutOf(stored))
     if (await hasLineScript($)) {
       const tmp = ((await $.env.get('TMPDIR')) || '/tmp').replace(/\/+$/, '')
-      mem.lineFile = `${tmp}/vitals/${await $.session.id()}.line`
+      mem.lineDir = `${tmp}/vitals`
     }
     await $.command.register({
       name: 'vitals',
@@ -907,7 +1035,8 @@ export const register: Register = (on, options) => {
       await update($, facts, f => (f ? { ...f, window } : f))
     }
     void sendAlfred($, cfg, mem, e.changed.includes('rateLimits'))
-    void refreshLine($, cfg, mem)
+    if (e.changed.includes('promptCache')) $.ui.invalidate('ui.render')
+    void refreshLine($, cfg, mem, e)
     return next(e)
   })
 
@@ -934,7 +1063,7 @@ export const register: Register = (on, options) => {
   // /clear and compaction start a new prefix; a resume or fork knows how long it was away and how big it is.
   on('classic.SessionStart', async ($, e, next) => {
     const r = await next(e)
-    ackedAt = 0
+    mem.acked = null
     if (e.source === 'clear') {
       await update($, facts, () => null)
       await update($, compacted, () => false)
@@ -957,6 +1086,7 @@ export const register: Register = (on, options) => {
       await update($, engine, g => ({ ...g, switchedTo: null }))
       await update($, warm, w => ({ ...w, since: lastAt, streak: 0 }))
     }
+    await refreshLine($, cfg, mem)
     return r
   }).catch(($, e, next) => next(e)) // a meter that fails to seed never holds up the session
 
@@ -973,7 +1103,7 @@ export const register: Register = (on, options) => {
   on('session.compact', async ($, e, next) => {
     const r = await next(e)
     // The summary is the next request's whole prefix: writing it is no cold write.
-    if (!e.agentId && !('skip' in r && r.skip)) {
+    if (!e.agentId && e.trigger !== 'precompute' && !('skip' in r && r.skip)) {
       await update($, facts, () => null)
       await update($, compacted, () => true)
       void refreshContext($, true)
@@ -981,9 +1111,10 @@ export const register: Register = (on, options) => {
     return r
   }).catch(($, e, next) => next(e)) // a failed reset never holds up a compaction
 
-  // Each main-thread request reads or writes the cache, and its start resets the TTL.
+  // Each main-thread request reads or writes the cache, and its start resets the TTL. Keep Warm's
+  // ping is a `model.fork`, never a step, so a step that starts while one is out is measured too.
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId || run.busy) return yield* next(e)
+    if (e.agentId) return yield* next(e)
     const startedAt = await $.clock.now()
     const r = yield* next(e)
     const u = r.usage
@@ -991,7 +1122,8 @@ export const register: Register = (on, options) => {
     const model = u.model || e.model
     const prompt = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
     const price = priceOf(model, prompt)
-    const ttl = resolveTtl(cfg.ttl, await read($, limits), (await read($, engine)).ttl)
+    const usage = await $.session.usage().catch(() => null)
+    const ttl = resolveTtl(cfg.ttl, await read($, limits), usage?.promptCache?.ttl ?? (await read($, engine)).ttl)
     const prev = (await read($, facts))?.ctx ?? 0
     const write = u.cache_creation_input_tokens
     const isColdWrite = prev >= COLD_WRITE_MIN && write >= COLD_WRITE_SHARE * prev
@@ -1010,7 +1142,7 @@ export const register: Register = (on, options) => {
     }))
     // The next request re-sends this prompt and this answer, on this model.
     const known = (await read($, facts))?.window
-    const window = known || (await $.session.usage()).context.window || 0
+    const window = known || usage?.context.window || 0
     const kept: CacheFacts = { lastAt: startedAt, ctx: prompt + u.output_tokens, window, model, effort: e.effort ?? null }
     await update($, facts, () => kept)
     await update($, compacted, () => false)
@@ -1058,20 +1190,24 @@ export const register: Register = (on, options) => {
     const kind = e.origin?.kind
     if (kind && kind !== 'composer' && kind !== 'bridge') return next(e)
     if (e.command || e.text.trimStart().startsWith('/')) return next(e)
-    const f = await read($, facts)
-    const { view, ttl, switched } = await snapshot($, cfg)
-    if (!f || view.state !== 'cold' || view.ctx < GUARD_MIN_TOKENS) return next(e)
+    // The same reading the band shows, so a session Vitals joined late (no facts of its own yet) is guarded too.
+    // Right after a compaction the next request writes the summary, which is no cold re-write.
+    const s = await snapshot($, cfg)
+    const { view, ttl, switched, cache } = s
+    if (view.state !== 'cold' || view.why === 'compacted' || view.recacheTokens < GUARD_MIN_TOKENS) return next(e)
+    // The last request this send follows, as stable as is known: its start, else the engine's expiry, else the transcript.
+    const key = `${await $.session.id()}|${s.facts?.lastAt ?? cache?.expiresAt ?? s.since ?? s.st.last?.at ?? 0}`
     const why = switched
       ? `The model changed to ${nameOf(view)}, so the prompt cache starts empty.`
-      : `The prompt cache went cold ${dur(view.idleMs - TTL_MS[ttl])} ago.`
+      : cache || view.why === 'unknown' ? 'The prompt cache is cold.' : `The prompt cache went cold ${dur(view.idleMs - TTL_MS[ttl])} ago.`
     const price = view.cold != null ? ` for ${usd(view.cold)}${view.warm != null && !switched ? ` (a warm read would be ${usd(view.warm)})` : ''}` : ''
-    const text = `Vitals: ${why} This message re-writes ~${tok(view.ctx)} tokens on ${nameOf(view)}${price}.`
-    if (guard === 'warn' || ackedAt === f.lastAt) {
+    const text = `Vitals: ${why} This message re-writes ~${tok(view.recacheTokens)} tokens on ${nameOf(view)}${price}.`
+    if (guard === 'warn' || mem.acked === key) {
       if (guard === 'warn') $.ui.log(text)
-      ackedAt = 0
+      mem.acked = null
       return next(e)
     }
-    ackedAt = f.lastAt
+    mem.acked = key
     return { drop: `${text} Send it again to go ahead, or /clear and start from a short summary. /vitals guard off stops these holds.` }
   }).catch(($, e, next) => next(e)) // a meter that fails never blocks a message
 
@@ -1082,7 +1218,7 @@ export const register: Register = (on, options) => {
     if (e.props.hasSurvey) return rest
     const { Box, Button, Text } = $.ui.resolve(e)
     const s = await snapshot($, cfg)
-    const d = lineData(s, cfg, await liveContext($))
+    const d = lineData(s, cfg)
     const chosen = bandFields(s, cfg)
     const segs: Segment[] = []
     let hasMain = false
@@ -1124,7 +1260,7 @@ export const register: Register = (on, options) => {
     const snap = await snapshot($, cfg)
     const { view, st, ls, ttl, now, total, w, warmOn, switched, guardMode, r, warmFrom, guardFrom, sent } = snap
     const me = snap.who
-    const d = lineData(snap, cfg, await liveContext($))
+    const d = lineData(snap, cfg)
     const lineText = lineOf(lineFields(snap, cfg), d)
     const LABEL = 14
     const NARROW = (e.props.bodyColumns ?? 60) < NARROW_BELOW
@@ -1329,7 +1465,7 @@ export const register: Register = (on, options) => {
     if (view.state !== 'none' && view.price) {
       const price = view.price
       put('now',
-        <Card k="next" title="Next Message" note={<Text dimColor>Re-sends the whole context</Text>}>
+        <Card k="next" title="Next Message" note={<Text dimColor>{view.recacheTokens === view.ctx ? 'Re-sends the whole context' : `${tok(view.recacheTokens)} cache tokens`}</Text>}>
           <Row k="warm" label="While Warm">
             <Text>
               <Text tabular bold={!cold} color={cold ? undefined : 'success'}>{usd(view.warm)}</Text>
@@ -1352,9 +1488,8 @@ export const register: Register = (on, options) => {
     }
 
     const forHours = Math.round(cfg.warmForMs / 3_600_000)
-    const pingIn = !switched && (view.state === 'warm' || view.state === 'soon') ? Math.max(0, view.leftMs - WARM_LEAD_MS[ttl]) : null
-    const windowLeft = w.since ? cfg.warmForMs - (now - w.since) : cfg.warmForMs
-    const pingUsd = warmUsd(view.price, view.ctx)
+    const ping = nextPing(snap, cfg)
+    const pingUsd = view.warm
     put('settings',
       <Card
         k="keep-warm"
@@ -1379,11 +1514,11 @@ export const register: Register = (on, options) => {
         {warmOn ? (
           <Row k="kw-next" label="Next Ping">
             <Text dimColor>
-              {pingIn == null
-                ? 'After your next message'
-                : windowLeft <= pingIn
+              {'inMs' in ping
+                ? `In ${dur(ping.inMs)}${pingUsd != null ? `, about ${usd(pingUsd)}` : ''}`
+                : ping.none === 'window'
                   ? 'None, the cache is let go after this window'
-                  : `In ${dur(pingIn)}${pingUsd != null ? `, about ${usd(pingUsd)}` : ''}`}
+                  : 'After your next message'}
             </Text>
           </Row>
         ) : null}

@@ -7,6 +7,7 @@ import { meterApi, setLatest, shareOf } from '../hooks/share'
 import { accountOf, clockOf, lineOf, loginFileOf, parseFields } from '../hooks/fields'
 import type { LineData } from '../hooks/fields'
 import { viewOf } from '../hooks/cache'
+import { versionedStore } from './store'
 
 type $T = Parameters<TestBody>[0]
 type LimitIn = { kind: string; percentUsed: number; resetsAt?: string }
@@ -36,19 +37,11 @@ type Account = {
 
 /** One account's world beneath the plugin: its folder, login record, limits and the Alfred engine. */
 const world = (on: On, a: Account = {}) => {
-  const seen = { store: new Map<string, unknown>(), status: [] as Array<string | undefined>, writes: new Map<string, string>(), posts: [] as Array<{ url: string; headers: Record<string, string>; body: string }> }
+  /** Writes the engine refuses from now on, as a folder that went read-only. */
+  const fails = { writes: false }
+  const seen = { id: 'sess-1', store: new Map<string, unknown>(), status: [] as Array<string | undefined>, writes: new Map<string, string>(), posts: [] as Array<{ url: string; headers: Record<string, string>; body: string }> }
   const store = new Map<string, unknown>(Object.entries(a.store ?? {}))
-  on('store.get', (_, e) => ({ value: store.get((e as { key: string }).key) }))
-  on('store.set', (_, e) => {
-    const { key, value } = e as { key: string; value: unknown }
-    store.set(key, JSON.parse(JSON.stringify(value)))
-    return { value: undefined }
-  })
-  on('store.delete', (_, e) => {
-    store.delete((e as { key: string }).key)
-    return { value: undefined }
-  })
-  on('store.keys', () => ({ value: [...store.keys()] }))
+  const { other, race } = versionedStore(on, store)
   mock.env(on, { HOME, TMPDIR: '/tmp/t/', ...(a.configDir ? { CLAUDE_CONFIG_DIR: a.configDir } : {}) })
   const login = a.configDir ? `${a.configDir}/.claude.json` : `${HOME}/.claude.json`
   const files: Record<string, string> = {
@@ -73,9 +66,11 @@ const world = (on: On, a: Account = {}) => {
   })
   on('fs.write', (_, e) => {
     const { path, text } = e as { path: string; text: string }
+    if (fails.writes) return { deny: `EACCES ${path}` }
     seen.writes.set(path, text)
     return { value: undefined }
   })
+  on('fs.exists', (_, e) => ({ value: seen.writes.has((e as { path: string }).path) }))
   on('settings.read', () => ({ value: { effortLevel: 'medium', ...(a.statusLine ? { statusLine: { type: 'command', command: a.statusLine } } : {}) } }))
   on('process.run', (_, e) => {
     const argv = (e as { argv: readonly string[] }).argv
@@ -95,7 +90,8 @@ const world = (on: On, a: Account = {}) => {
   })
   seen.store = store
   on('session.surfaces', () => ({ value: a.surfaces ?? ['desktop'] }))
-  on('session.id', () => ({ value: 'sess-1' }))
+  on('session.id', () => ({ value: seen.id }))
+  on('classic.SessionStart', () => ({}))
   on('session.cwd', () => ({ value: '/work/app' }))
   on('session.root', () => ({ value: '/work/app' }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
@@ -121,7 +117,7 @@ const world = (on: On, a: Account = {}) => {
   on('ui.open', () => ({ value: { isPlaced: true as const } }))
   on('classic.UserPromptSubmit', () => ({}))
   on('prompt.compose', () => ({ sections: [] }))
-  return seen
+  return Object.assign(seen, { other, race, fails })
 }
 
 const LIMITS_B: LimitIn[] = [
@@ -266,6 +262,31 @@ for (const [where, surface, statusLine] of [
   })
 }
 
+test('/clear writes the same line under the new session id', options({ lineFields: 'model' }), async ($, on) => {
+  const seen = world(on, { statusLine: 'vitals/bin/statusline.sh' })
+  mock.clock(on, { now: NOW })
+  await start($, 'terminal')
+  seen.id = 'sess-2'
+  await $.classic.SessionStart({ source: 'clear' } as never)
+  expect(seen.writes.get('/tmp/t/vitals/sess-2.line')).toBe('Opus 5.5')
+  await cache($, 'line set branch')
+  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('Opus 5.5')
+  expect(seen.writes.get('/tmp/t/vitals/sess-2.line')).toBe('⎇ main')
+})
+
+test('promptCache measurements refresh the terminal line immediately', options({ lineFields: 'cache' }), async ($, on) => {
+  const seen = world(on, { statusLine: 'vitals/bin/statusline.sh' })
+  mock.clock(on, { now: NOW })
+  await start($, 'terminal')
+  await step($)
+  await $.session.measure({
+    changed: ['promptCache'], context: { window: 1_000_000 }, rateLimits: [],
+    promptCache: { ttl: '5m', isWarm: true, expiresAt: NOW + 120_000 },
+  })
+  await settle($)
+  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('● Warm 2m')
+})
+
 test('statusLine off pins nothing; on pins it in a terminal with the script too', async ($, on) => {
   const seen = world(on, { surfaces: ['terminal'], statusLine: 'vitals/bin/statusline.sh' })
   mock.clock(on, { now: NOW })
@@ -275,8 +296,43 @@ test('statusLine off pins nothing; on pins it in a terminal with the script too'
   expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · ctx 30% · ⎇ main')
   await cache($, 'line off')
   expect(seen.status.at(-1)).toBeUndefined()
-  // The terminal script still gets its line.
+  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('')
+  await cache($, 'line auto')
+  expect(seen.status.at(-1)).toBeUndefined()
   expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('A · Opus 5.5 · medium · ctx 30% · ⎇ main')
+})
+
+test('a line file the system cleared comes back, and line off writes its empty file again or says it could not', options({ lineFields: 'model' }), async ($, on) => {
+  const seen = world(on, { statusLine: 'vitals/bin/statusline.sh' })
+  const clock = mock.clock(on, { now: NOW })
+  await start($, 'terminal')
+  const file = '/tmp/t/vitals/sess-1.line'
+  expect(await cache($, 'line off')).toBe('The status line is off, including the terminal script.')
+  expect(seen.writes.get(file)).toBe('')
+  // The temporary folder is cleared between two refreshes of the same session.
+  seen.writes.delete(file)
+  await clock.advance(15_000)
+  expect(seen.writes.get(file)).toBe('')
+  seen.writes.delete(file)
+  await cache($, 'line off')
+  expect(seen.writes.get(file)).toBe('')
+  seen.fails.writes = true
+  expect(await cache($, 'line off')).toContain('could not be written')
+})
+
+test('a layout change keeps what another session chose since this one started', async ($, on) => {
+  const seen = world(on)
+  mock.clock(on, { now: NOW })
+  await start($)
+  // Another session switched the line off after this one read the layout.
+  seen.other('layout', { band: null, line: null, status: 'off' })
+  await cache($, 'band set cache')
+  expect(seen.store.get('layout')).toEqual({ band: ['cache'], line: null, status: 'off' })
+  // Another session writes between this one's read and its write: the change is made again over it.
+  seen.race('layout', { band: ['cache'], line: ['model'], status: 'off' })
+  expect(await cache($, 'band show next')).toBe('The band shows: cache, next.')
+  expect(seen.store.get('layout')).toEqual({ band: ['cache', 'next'], line: ['model'], status: 'off' })
+  expect(await cache($, 'line')).toContain('Pinned under the prompt: off.')
 })
 
 test('statusLine on in the plugin settings pins the line in the desktop app', options({ statusLine: 'on' }), async ($, on) => {
@@ -285,6 +341,18 @@ test('statusLine on in the plugin settings pins the line in the desktop app', op
   await start($)
   expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 30% · ⎇ main')
   expect(seen.writes.size).toBe(0)
+})
+
+test('hiding the last field leaves each saved layout intact', async ($, on) => {
+  const seen = world(on)
+  mock.clock(on, { now: NOW })
+  await start($)
+  for (const where of ['band', 'line']) {
+    await cache($, `${where} set cache`)
+    expect(await cache($, `${where} hide cache`)).toContain('at least one field')
+    expect(await cache($, where)).toContain('shows: cache.')
+  }
+  expect(seen.store.get('layout')).toEqual({ band: ['cache'], line: ['cache'], status: null })
 })
 
 test('/cache line hide, show and set change the line and stay for the account; reset follows the settings', options({ statusLine: 'on' }), async ($, on) => {

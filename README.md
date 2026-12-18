@@ -12,7 +12,7 @@ Works in the terminal and in the Claude Code desktop app. With Keep Warm off (th
 
 ## Why
 
-Claude Code bills and limits you by what it re-sends, and most of that is the context. Whether the next message reads it from the prompt cache (cheap) or writes it again (12 to 20 times the price of a read) depends on how long you have been away. Claude Code does not show that, nor when a limit resets, nor what a compaction would save. Vitals does, without repeating what Claude Code already shows (model, effort and permission mode are in the desktop footer).
+Claude Code re-sends your context with each message. The price depends on the model and cache lifetime (TTL). For example, at the [Opus 5.5 rates](hooks/cache.ts), reading 150k cached tokens costs $0.03. Writing them again with a 1h TTL costs $1.20, or 40 times as much. Vitals shows when the cache expires, when a limit resets and what a compaction would save.
 
 ## Install
 
@@ -40,7 +40,7 @@ Vitals was called Cache Meter until 0.6.0. Run `claude plugin uninstall cache-me
 
 | Part | Shows |
 | --- | --- |
-| **Cache** | Warm with the time left (a warning color in the last 10 minutes, last minute on a 5m TTL), or cold with the idle time. After a compaction, or a session that comes back after a restart, it knows the cache is cold. |
+| **Cache** | Warm with the time left (a warning color in the last 10 minutes, last minute on a 5m TTL), or cold with the idle time. A compaction turns the cache cold only once its summary replaces the conversation. |
 | **Next** | What re-sending the context costs while warm (cache read), and in the last minutes what it will cost once cold (cache write). |
 | **Account and limits** | Which account the session runs on, when you run more than one (see [Accounts](#accounts)), and percent used with the time to reset for each limit your plan reports (an Ultra plan reports only the weekly one). Warning at 80%, error at 95%. Resets read as `6d 15h`, within a day as `14h 20m`. |
 | **Context** | Tokens in the context and their share of the window. |
@@ -95,7 +95,9 @@ To use it in the terminal, add this to the account's `settings.json` (`~/.claude
 }
 ```
 
-Before the plugin has written a session's line (its first moment, or with the plugin off), the script prints a short line from the status line JSON Claude Code hands it: model, limits, context. The script sends nothing anywhere. It needs `jq` for that fallback; without it, it prints nothing until the plugin's line is there.
+With `/vitals line auto` (the default), only the configured terminal script draws the line. `/vitals line on` also pins it under the prompt, including on desktop. `/vitals line off` unpins it and writes an empty file for the session, so the script stays silent. The band above the prompt is independent.
+
+Until a file exists, the script can show the model, limits and context from Claude Code's JSON. It uses Perl to filter control characters and limit either output to 4 KiB. It skips symbolic links and non-regular files. The JSON fallback also needs `jq`. The script sends nothing anywhere.
 
 ## Fields
 
@@ -159,11 +161,13 @@ A rename is kept per account, so every session on it shows the new name. The aut
 
 Off by default. Shortly before the cache would expire (5 minutes before on a 1h TTL, 45 seconds on 5m), it forks one tool-less question over the session's own transcript, on the same model and system prompt. The API serves that prefix from the cache, the read starts the TTL over, and nothing is added to the conversation.
 
-Each ping costs one cache read of the context (about $0.03 for 150k tokens on Opus 5.5) instead of a full re-write later (about $1.20). It stops `keepWarmFor` after your last message, and switches itself off if a ping ever finds the cache already gone.
+On Opus 5.5 with a 1h TTL, the cache read for 150k tokens costs about $0.03 per successful ping. Rewriting that prefix after expiry costs about $1.20. If the model price is unknown, the ping total shows `n/a`.
+
+Keep Warm stops `keepWarmFor` after your last message. A failed ping with no usage can retry after 30 seconds, then 60 seconds, for up to three attempts before that expiry. A ping that finds the cache already gone switches Keep Warm off.
 
 ## Cold send guard
 
-Off by default. When the cache has gone cold and the context is over 50k tokens, the first message you send is held once, with its re-cache price. Send it again to go ahead, or `/clear` and start from a summary. Slash commands and prompts nobody typed (task notifications, scheduled prompts, other sessions) are never held. `guard: warn` only shows the price.
+Off by default. With `guard: confirm`, Vitals holds a message once when a cold cache needs at least 50k tokens rewritten and shows the estimated price. **The next message goes through even if you change the text**, as long as the last request is still the same. You can also use `/clear` and start from a summary. Slash commands and prompts nobody typed (task notifications, scheduled prompts, other sessions) are never held. `guard: warn` only shows the price.
 
 ## On, off and where
 
@@ -183,7 +187,7 @@ All in `/plugin configure vitals@vitals`, stored as `pluginConfigs` in your user
 
 | Setting | Values | Default |
 | --- | --- | --- |
-| `ttl` | `auto`, `1h`, `5m` | `auto`: 1h on a subscription, 5m on an API key |
+| `ttl` | `auto`, `1h`, `5m` | `auto`: use the engine reading, then estimate from usage limits |
 | `guard` | `off`, `confirm`, `warn` | `off` |
 | `keepWarm` | `off`, `on` | `off` |
 | `keepWarmFor` | `1h`, `2h`, `4h`, `8h` | `2h` after your last message |
@@ -231,7 +235,7 @@ With `alfred` on, Vitals sends the session's usage reading to the local Alfred e
 - A model the price table does not know shows no prices at all, never a guess from a neighbouring model.
 - The TTL is the one the engine reports when it reports one; the `ttl` setting wins when set by hand.
 - A usage limit past its reset time says "Just reset" until the next reply brings the new figure.
-- After a restart the last known limits stay until the API reports new ones, so a subscription keeps its 1h TTL and its prices.
+- In `auto`, the engine supplies the cache state, expiry and token count. When it cannot report a TTL, Vitals uses the last model switch, then estimates 1h with usage limits or 5m without. The last known limits survive a restart.
 - The hit rate rounds down: it never shows 100% unless every token was read from cache.
 - Not visible to Vitals: a side chat or another tool that reads the same cache. Then the real cache can be warmer than shown, never colder.
 
@@ -248,7 +252,8 @@ With `alfred` on, Vitals sends the session's usage reading to the local Alfred e
 ```bash
 claude --plugin-dir .          # run Claude Code with this folder loaded
 claude plugin validate .       # what the module hooks and adds to $, and anything the engine would refuse
-claude plugin test .           # the tests in tests/
+claude plugin test .           # the plugin tests in tests/
+bash tests/statusline.sh       # terminal file and JSON fallback
 ```
 
 Loading the folder once writes the API types to `.claude-plugin/types/` (ignored by git), so `tsc -p .` type-checks the module. Issues and pull requests are welcome; see [CHANGELOG.md](CHANGELOG.md) for what changed.

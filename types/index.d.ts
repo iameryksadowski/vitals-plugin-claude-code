@@ -38,7 +38,10 @@ export type KeepWarm = {
   since: number
   streak: number
   pings: number
-  usd: number
+  /** Unknown if any billed ping has no price. */
+  usd: number | null
+  /** Attempts belong to one cache expiry, even if a fork leaves the engine reading unchanged. */
+  attempts?: { expiresAt: number; count: number; retryAt: number }
   lastPingAt: number
   /** Pings that found the cache already gone and paid a full write. */
   missed: number

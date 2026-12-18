@@ -10,6 +10,12 @@ All notable changes to this project are documented here. The format follows [Kee
 - Preparing a summary in advance leaves the active conversation's cache intact.
 - The terminal line follows the new session after `/clear`. Turning it off silences the script as well. The script skips links and non-regular files, limits output and strips control characters.
 - Invalid switch arguments leave settings alone. Hiding every field keeps the previous layout and explains how to replace it.
+- The cold send guard held nothing in a session Vitals joined after its last reply. It now decides from the same reading as the band, so the first expensive message is held (or, with `warn`, priced) there too.
+- A repo switch or a layout change from `/vitals` could put back another session's older choice, such as turning Keep Warm on again for the repo. Only the changed field is written, over the newest stored record, and tried again if another session wrote in between.
+- `/vitals compact` with anything after it (such as `compact off`) compacted the conversation. It now changes nothing and points to `/vitals autocompact off`. `line on|off|auto` and `band|line reset` with extra words change nothing either.
+- A message sent while a Keep Warm ping was out went unmeasured: request count, context and the kept session figures missed it. Every main request is measured now, and a ping that ends later leaves the newer figures alone.
+- After the system cleared the temporary folder, the terminal line came back although it was off. The file is checked every 15 seconds and written again, `/vitals line off` always writes it, and says so if it cannot.
+- The pane announced a Keep Warm ping that the timer would never send when Vitals did not know the last message. Both follow one rule: with no known last message the pane shows "After your next message", and the window counts from a last message restored at start.
 
 ### Changed
 

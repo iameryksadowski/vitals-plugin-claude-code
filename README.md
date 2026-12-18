@@ -71,7 +71,7 @@ Compacting costs about one pass over the context, so it is cheapest at a break y
 Then the band shows `Compact` with the reason.
 
 ```
-/vitals compact                   compact now, as /compact does (or Compact Now in the pane)
+/vitals compact                   compact now, as /compact does (or Compact Now in the pane); anything after it is refused
 /vitals autocompact on | off      switch Claude Code's own auto-compact, as /config does
 ```
 
@@ -95,7 +95,7 @@ To use it in the terminal, add this to the account's `settings.json` (`~/.claude
 }
 ```
 
-With `/vitals line auto` (the default), only the configured terminal script draws the line. `/vitals line on` also pins it under the prompt, including on desktop. `/vitals line off` unpins it and writes an empty file for the session, so the script stays silent. The band above the prompt is independent.
+With `/vitals line auto` (the default), only the configured terminal script draws the line. `/vitals line on` also pins it under the prompt, including on desktop. `/vitals line off` unpins it and writes an empty file for the session, so the script stays silent. If the system clears the temporary folder, the file is written again within 15 seconds. The band above the prompt is independent.
 
 Until a file exists, the script can show the model, limits and context from Claude Code's JSON. It uses Perl to filter control characters and limit either output to 4 KiB. It skips symbolic links and non-regular files. The JSON fallback also needs `jq`. The script sends nothing anywhere.
 
@@ -163,11 +163,11 @@ Off by default. Shortly before the cache would expire (5 minutes before on a 1h 
 
 On Opus 5.5 with a 1h TTL, the cache read for 150k tokens costs about $0.03 per successful ping. Rewriting that prefix after expiry costs about $1.20. If the model price is unknown, the ping total shows `n/a`.
 
-Keep Warm stops `keepWarmFor` after your last message. A failed ping with no usage can retry after 30 seconds, then 60 seconds, for up to three attempts before that expiry. A ping that finds the cache already gone switches Keep Warm off.
+Keep Warm stops `keepWarmFor` after your last message. In a session Vitals joined without knowing when that was, it waits for your next message before the first ping, and the pane says so. A failed ping with no usage can retry after 30 seconds, then 60 seconds, for up to three attempts before that expiry. A ping that finds the cache already gone switches Keep Warm off.
 
 ## Cold send guard
 
-Off by default. With `guard: confirm`, Vitals holds a message once when a cold cache needs at least 50k tokens rewritten and shows the estimated price. **The next message goes through even if you change the text**, as long as the last request is still the same. You can also use `/clear` and start from a summary. Slash commands and prompts nobody typed (task notifications, scheduled prompts, other sessions) are never held. `guard: warn` only shows the price.
+Off by default. With `guard: confirm`, Vitals holds a message once when a cold cache needs at least 50k tokens rewritten and shows the estimated price. **The next message goes through even if you change the text**, as long as the last request is still the same. You can also use `/clear` and start from a summary. Slash commands and prompts nobody typed (task notifications, scheduled prompts, other sessions) are never held. This also holds in a session Vitals joined after its last reply, from the first message on. `guard: warn` only shows the price.
 
 ## On, off and where
 

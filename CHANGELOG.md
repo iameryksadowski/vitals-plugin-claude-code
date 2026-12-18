@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Automatic TTL, cache prices and Keep Warm follow Claude Code's prompt cache. Keep Warm rechecks the expiry before pinging, limits retries and reports unknown costs as `n/a`.
+- Preparing a summary in advance leaves the active conversation's cache intact.
+- The terminal line follows the new session after `/clear`. Turning it off silences the script as well. The script skips links and non-regular files, limits output and strips control characters.
+- Invalid switch arguments leave settings alone. Hiding every field keeps the previous layout and explains how to replace it.
+
+### Changed
+
+- Clarified status line modes, the next-message behavior of cold send confirmation and how cache prices vary by model and TTL.
+
 ## [0.7.2] - 2026-11-16
 
 ### Fixed

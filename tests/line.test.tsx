@@ -36,7 +36,7 @@ type Account = {
 
 /** One account's world beneath the plugin: its folder, login record, limits and the Alfred engine. */
 const world = (on: On, a: Account = {}) => {
-  const seen = { store: new Map<string, unknown>(), status: [] as Array<string | undefined>, writes: new Map<string, string>(), posts: [] as Array<{ url: string; headers: Record<string, string>; body: string }> }
+  const seen = { id: 'sess-1', store: new Map<string, unknown>(), status: [] as Array<string | undefined>, writes: new Map<string, string>(), posts: [] as Array<{ url: string; headers: Record<string, string>; body: string }> }
   const store = new Map<string, unknown>(Object.entries(a.store ?? {}))
   on('store.get', (_, e) => ({ value: store.get((e as { key: string }).key) }))
   on('store.set', (_, e) => {
@@ -95,7 +95,8 @@ const world = (on: On, a: Account = {}) => {
   })
   seen.store = store
   on('session.surfaces', () => ({ value: a.surfaces ?? ['desktop'] }))
-  on('session.id', () => ({ value: 'sess-1' }))
+  on('session.id', () => ({ value: seen.id }))
+  on('classic.SessionStart', () => ({}))
   on('session.cwd', () => ({ value: '/work/app' }))
   on('session.root', () => ({ value: '/work/app' }))
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
@@ -266,6 +267,31 @@ for (const [where, surface, statusLine] of [
   })
 }
 
+test('/clear writes the same line under the new session id', options({ lineFields: 'model' }), async ($, on) => {
+  const seen = world(on, { statusLine: 'vitals/bin/statusline.sh' })
+  mock.clock(on, { now: NOW })
+  await start($, 'terminal')
+  seen.id = 'sess-2'
+  await $.classic.SessionStart({ source: 'clear' } as never)
+  expect(seen.writes.get('/tmp/t/vitals/sess-2.line')).toBe('Opus 5.5')
+  await cache($, 'line set branch')
+  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('Opus 5.5')
+  expect(seen.writes.get('/tmp/t/vitals/sess-2.line')).toBe('⎇ main')
+})
+
+test('promptCache measurements refresh the terminal line immediately', options({ lineFields: 'cache' }), async ($, on) => {
+  const seen = world(on, { statusLine: 'vitals/bin/statusline.sh' })
+  mock.clock(on, { now: NOW })
+  await start($, 'terminal')
+  await step($)
+  await $.session.measure({
+    changed: ['promptCache'], context: { window: 1_000_000 }, rateLimits: [],
+    promptCache: { ttl: '5m', isWarm: true, expiresAt: NOW + 120_000 },
+  })
+  await settle($)
+  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('● Warm 2m')
+})
+
 test('statusLine off pins nothing; on pins it in a terminal with the script too', async ($, on) => {
   const seen = world(on, { surfaces: ['terminal'], statusLine: 'vitals/bin/statusline.sh' })
   mock.clock(on, { now: NOW })
@@ -275,7 +301,9 @@ test('statusLine off pins nothing; on pins it in a terminal with the script too'
   expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · ctx 30% · ⎇ main')
   await cache($, 'line off')
   expect(seen.status.at(-1)).toBeUndefined()
-  // The terminal script still gets its line.
+  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('')
+  await cache($, 'line auto')
+  expect(seen.status.at(-1)).toBeUndefined()
   expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('A · Opus 5.5 · medium · ctx 30% · ⎇ main')
 })
 
@@ -285,6 +313,18 @@ test('statusLine on in the plugin settings pins the line in the desktop app', op
   await start($)
   expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 30% · ⎇ main')
   expect(seen.writes.size).toBe(0)
+})
+
+test('hiding the last field leaves each saved layout intact', async ($, on) => {
+  const seen = world(on)
+  mock.clock(on, { now: NOW })
+  await start($)
+  for (const where of ['band', 'line']) {
+    await cache($, `${where} set cache`)
+    expect(await cache($, `${where} hide cache`)).toContain('at least one field')
+    expect(await cache($, where)).toContain('shows: cache.')
+  }
+  expect(seen.store.get('layout')).toEqual({ band: ['cache'], line: ['cache'], status: null })
 })
 
 test('/cache line hide, show and set change the line and stay for the account; reset follows the settings', options({ statusLine: 'on' }), async ($, on) => {

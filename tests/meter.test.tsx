@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { On, SessionPromptCache } from 'claude-code'
 
 import { SEP } from '../hooks/band'
 
@@ -37,6 +37,7 @@ const FORK_MISS: Fork = { isAnswered: true, text: 'OK', usage: { input_tokens: 3
 type World = {
   limits?: LimitIn[]
   usage?: Usage
+  readCache?: () => SessionPromptCache | undefined
   cost?: number | null
   fork?: Fork
   placed?: boolean
@@ -98,6 +99,7 @@ const engine = (on: On, w: World = {}) => {
   }))
   const state = {
     usage: w.usage ?? OPUS,
+    promptCache: undefined as SessionPromptCache | undefined,
     limits: w.limits ?? [FIVE_HOUR, WEEKLY],
     fork: w.fork ?? FORK_HIT,
     root: w.root ?? '/work/app',
@@ -114,6 +116,7 @@ const engine = (on: On, w: World = {}) => {
         ...((e as { breakdown?: string } | undefined)?.breakdown && state.breakdown ? { breakdown: state.breakdown as never } : {}),
       },
       rateLimits: state.limits,
+      promptCache: w.readCache?.() ?? state.promptCache,
       cost: w.cost === null ? undefined : { usd: w.cost ?? 3.5 },
     },
   }))
@@ -315,12 +318,30 @@ test('an API key with no limits caches for 5 minutes and shows no limit', { opti
   expect(line).toContain('Cold Idle 5m')
 })
 
-test('the ttl setting wins over the guess', { options: { ttl: '5m' } }, async ($, on) => {
-  engine(on)
+test('the ttl setting wins over the engine clock and the guess', { options: { ttl: '5m' } }, async ($, on) => {
+  const { state } = engine(on)
+  state.promptCache = { ttl: '1h', isWarm: false }
   mock.clock(on, { now: NOW })
   await start($)
   await step($)
   expect((await bandLine($)).line).toContain('Warm 5m left')
+})
+
+test('auto uses the live cache clock and prices the reported prefix separately from context', { options: { guard: 'confirm' } }, async ($, on) => {
+  const { state } = engine(on)
+  mock.clock(on, { now: NOW })
+  await start($)
+  state.promptCache = { ttl: '5m', isWarm: true, expiresAt: NOW + 2 * MIN, recacheTokens: 150_000 }
+  await step($)
+  const { line } = await bandLine($)
+  expect(line).toContain('Warm 2m left')
+  expect(line).toContain('Next $0.03')
+  expect(line).toContain('Context 301k')
+  state.promptCache.isWarm = false
+  expect((await send($, 'go')).drop).toContain('~150k tokens on Opus 5.5 for $0.75')
+  state.promptCache.isWarm = true
+  state.promptCache.expiresAt = NOW
+  expect((await bandLine($)).line).toContain('Cache Cold')
 })
 
 test('the TTL the engine reports wins over the guess', async ($, on) => {
@@ -630,7 +651,7 @@ test('/cache with a pane says where it went', async ($, on) => {
 
 // ── The cold send guard ─────────────────────────────────────────────────────
 
-test('the first message into a cold cache is held once with its price; the resend goes', { options: { guard: 'confirm' } }, async ($, on) => {
+test('the first cold send is held once and the next message goes through even if edited', { options: { guard: 'confirm' } }, async ($, on) => {
   engine(on)
   const clock = mock.clock(on, { now: NOW })
   await start($)
@@ -640,7 +661,7 @@ test('the first message into a cold cache is held once with its price; the resen
   expect(first.drop).toBe(
     'Vitals: The prompt cache went cold 5m ago. This message re-writes ~301k tokens on Opus 5.5 for $2.41 (a warm read would be $0.06). Send it again to go ahead, or /clear and start from a short summary. /vitals guard off stops these holds.',
   )
-  expect((await send($, 'what next?')).drop).toBeUndefined()
+  expect((await send($, 'changed my mind')).drop).toBeUndefined()
 })
 
 test('the guard lets through warm sends, small contexts, commands and prompts nobody typed', { options: { guard: 'confirm' } }, async ($, on) => {
@@ -870,6 +891,19 @@ test('Keep Warm is off by default and never pings', async ($, on) => {
   expect(seen.forks).toBe(0)
 })
 
+test('invalid switch arguments never toggle the session or change engine settings', async ($, on) => {
+  const { seen } = engine(on, { placed: false })
+  mock.clock(on, { now: NOW })
+  await start($)
+  for (const args of ['warm of', 'guard onn', 'autocompact of', 'warm on extra', 'guard repo on extra']) {
+    expect(await cache($, args)).toContain('Usage: /vitals')
+  }
+  const summary = await cache($)
+  expect(summary).toContain('Keep Warm     Off (Plugin settings')
+  expect(summary).toContain('Cold Guard    Off (Plugin settings')
+  expect(seen.config).toEqual([])
+})
+
 test('Keep Warm switches from the pane and with /cache warm', async ($, on) => {
   engine(on)
   mock.clock(on, { now: NOW })
@@ -930,15 +964,18 @@ test('a ping that finds the cache gone switches Keep Warm off and says so', { op
   await ui.unmount()
 })
 
-test('a fork with nothing to fork or an API error changes nothing', { options: { keepWarm: 'on' } }, async ($, on) => {
+test('a failed fork backs off and stops after three attempts per expiry', { options: { keepWarm: 'on' } }, async ($, on) => {
   const { seen, state } = engine(on, { fork: { isAnswered: false, reason: 'nothing-to-fork' } })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
-  await clock.advance(56 * MIN)
-  expect(seen.forks).toBeGreaterThan(0)
+  await clock.advance(55 * MIN + 15_000)
+  expect(seen.forks).toBe(1)
   state.fork = { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } }
   await clock.advance(MIN)
+  expect(seen.forks).toBe(2)
+  await clock.advance(3 * MIN)
+  expect(seen.forks).toBe(3)
   const ui = await paneAt($, 'settings')
   expect((await ui.find({ key: 'keep-warm-toggle' }))?.text).toBe('Turn Off')
   expect(await ui.find({ type: 'Text', text: /too late/ })).toBeUndefined()
@@ -946,6 +983,40 @@ test('a fork with nothing to fork or an API error changes nothing', { options: {
   // Never counted as a ping, so the cache still runs out on time.
   await clock.advance(5 * MIN)
   expect((await bandLine($)).line).toContain('Cold')
+})
+
+test('Keep Warm cancels a due ping if the cache is renewed before the fork', { options: { keepWarm: 'on' } }, async ($, on) => {
+  let due = false
+  const { seen } = engine(on, {
+    readCache: () => {
+      const expiresAt = NOW + (due ? MIN : 5 * MIN)
+      due = false
+      return { ttl: '5m', isWarm: true, expiresAt }
+    },
+  })
+  const clock = mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  await clock.settle()
+  due = true
+  await clock.advance(15_000)
+  expect(seen.forks).toBe(0)
+})
+
+test('Keep Warm follows each live expiry once and reports unknown ping cost', { options: { keepWarm: 'on' } }, async ($, on) => {
+  const { seen, state } = engine(on, { usage: { ...OPUS, model: 'unknown' } })
+  const clock = mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  state.promptCache = { ttl: '5m', isWarm: false, expiresAt: NOW + MIN }
+  await clock.advance(15_000)
+  expect(seen.forks).toBe(0)
+  state.promptCache.isWarm = true
+  await clock.advance(30_000)
+  expect(seen.forks).toBe(1)
+  const ui = await paneAt($, 'settings')
+  expect(await ui.find({ type: 'Text', text: /n\/a in all/ })).toBeDefined()
+  await ui.unmount()
 })
 
 test('Keep Warm never pings a cache the model switch already lost', { options: { keepWarm: 'on' } }, async ($, on) => {
@@ -1003,6 +1074,8 @@ test('a compaction of the main conversation makes the band read Cold, Compacted;
   await step($)
   const messages = (SUMMARY as { messages: unknown[] }).messages
   await $.session.compact({ trigger: 'auto', agentId: 'a1', messages } as never)
+  expect((await bandLine($)).line).toContain('● Cache Warm 1h 00m left')
+  await $.session.compact({ trigger: 'precompute', messages } as never)
   expect((await bandLine($)).line).toContain('● Cache Warm 1h 00m left')
   await $.session.compact({ trigger: 'manual', messages } as never)
   await settle($)

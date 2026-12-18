@@ -1,4 +1,5 @@
 // Pure cache math and formatting. Nothing here touches the engine.
+import type { SessionPromptCache } from 'claude-code'
 
 export type Ttl = '1h' | '5m'
 
@@ -154,6 +155,8 @@ export type CacheView = {
   /** Time left before the cache lapses (0 when cold). */
   leftMs: number
   ctx: number
+  /** The part of the context that would need a new cache write. */
+  recacheTokens: number
   window: number
   model: string | null
   effort: string | number | null
@@ -169,13 +172,17 @@ export const viewOf = (
   f: { lastAt: number; ctx: number; window: number; model: string | null; effort: string | number | null } | null,
   now: number,
   ttl: Ttl,
+  cache?: SessionPromptCache,
 ): CacheView => {
   const ctx = f?.ctx ?? 0
+  const recacheTokens = cache?.recacheTokens ?? ctx
   const price = priceOf(f?.model, ctx)
-  const base = { ctx, window: f?.window ?? 0, model: f?.model ?? null, effort: f?.effort ?? null, price, warm: warmUsd(price, ctx), cold: coldUsd(price, ctx, ttl) }
+  const base = { ctx, recacheTokens, window: f?.window ?? 0, model: f?.model ?? null, effort: f?.effort ?? null, price, warm: warmUsd(price, recacheTokens), cold: coldUsd(price, recacheTokens, ttl) }
   if (!f || f.lastAt <= 0 || ctx <= 0) return { state: 'none', idleMs: 0, leftMs: 0, ...base }
   const idleMs = Math.max(0, now - f.lastAt)
-  const leftMs = Math.max(0, TTL_MS[ttl] - idleMs)
+  const leftMs = cache
+    ? cache.isWarm ? Math.max(0, (cache.expiresAt ?? now) - now) : 0
+    : Math.max(0, TTL_MS[ttl] - idleMs)
   const state: CacheState = leftMs === 0 ? 'cold' : leftMs <= SOON_MS[ttl] ? 'soon' : 'warm'
   return { state, idleMs, leftMs, ...base }
 }

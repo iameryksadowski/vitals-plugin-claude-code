@@ -30,7 +30,7 @@
     "ttl": {
       "type": "string",
       "title": "Prompt cache lifetime",
-      "description": "auto: 1h on a Claude subscription, 5m on an API key. Set it by hand if you changed promptCacheTtl.",
+      "description": "auto: follow Claude Code's prompt cache clock. If no TTL is reported, estimate 1h with usage limits or 5m without. Set 1h or 5m to override the clock.",
       "default": "auto",
       "options": [
         "auto",
@@ -86,7 +86,7 @@
     "statusLine": {
       "type": "string",
       "title": "Status line under the prompt",
-      "description": "auto: the terminal's statusLine script prints it; the band above the prompt covers the desktop app, so nothing is pinned twice. on: also pinned under the prompt (the desktop app too). off: nowhere. /vitals line on|off|auto per account.",
+      "description": "auto: only the configured terminal script shows the line. on: also pin it under the prompt, including on desktop. off: hide both. The band is independent. Use /vitals line on|off|auto per account.",
       "default": "auto",
       "options": [
         "auto",

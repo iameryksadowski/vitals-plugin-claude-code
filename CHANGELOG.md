@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-18
+
 ### Fixed
 
 - Automatic TTL, cache prices and Keep Warm follow Claude Code's prompt cache. Keep Warm rechecks the expiry before pinging, limits retries and reports unknown costs as `n/a`.

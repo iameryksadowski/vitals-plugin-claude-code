@@ -25,8 +25,13 @@ const pane = (bodyColumns = 60) =>
     props: { title: 'Prompt Cache', isFocused: false, bodyColumns, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} },
   }) as const
 
+/** A fuller band: the next price and the compact hint beside the defaults (not the old default itself, which now reads as the new one). */
+const FULL_BAND = { options: { bandFields: 'cache, next, account, 5h, 7d, context, compact' } }
+
 const FIVE_HOUR: LimitIn = { kind: 'five_hour', percentUsed: 42, resetsAt: '2026-10-31T03:10:00Z' }
 const WEEKLY: LimitIn = { kind: 'seven_day', percentUsed: 88, resetsAt: '2026-11-02T04:00:00Z' }
+/** Limits well under 80%: Keep Warm pings. */
+const CALM: LimitIn[] = [FIVE_HOUR]
 
 /** One 301k-token Opus 5.5 request: 290k read, 8k written, 2k new, 1k out. */
 const OPUS: Usage = { model: 'claude-opus-5-5', input_tokens: 2_000, output_tokens: 1_000, cache_read_input_tokens: 290_000, cache_creation_input_tokens: 8_000 }
@@ -95,24 +100,35 @@ const engine = (on: On, w: World = {}) => {
     fork: w.fork ?? FORK_HIT,
     root: w.root ?? '/work/app',
     breakdown: w.breakdown ?? null,
+    /** The live window the engine reports: the model's, or the auto-compact window set for it. */
+    window: 1_000_000,
     compact: w.compact ?? SUMMARY,
     /** Holds the fork's answer until it resolves, as a slow API reply does. */
     hold: null as (() => Promise<void>) | null,
+    /** Holds the next /context readings' answers, each read as it stood when asked, as slow readings do. */
+    holdReadings: [] as Array<() => Promise<void>>,
+    /** Where the session draws: the desktop app; empty for a plain -p run. */
+    surfaces: ['desktop'] as string[],
   }
-  on('session.usage', (_, e) => ({
-    value: {
+  on('session.surfaces', () => ({ value: state.surfaces as never }))
+  on('session.usage', async (_, e) => {
+    const asked = (e as { breakdown?: string } | undefined)?.breakdown
+    const breakdown = state.breakdown
+    const hold = asked ? state.holdReadings.shift() : undefined
+    if (hold) await hold()
+    return { value: {
       startedAt: 0,
       context: {
         tokens: 300_000,
-        window: 1_000_000,
-        percent: 30,
-        ...((e as { breakdown?: string } | undefined)?.breakdown && state.breakdown ? { breakdown: state.breakdown as never } : {}),
+        window: state.window,
+        percent: Math.round((300_000 / state.window) * 100),
+        ...(asked && breakdown ? { breakdown: breakdown as never } : {}),
       },
       rateLimits: state.limits,
       promptCache: w.readCache?.() ?? state.promptCache,
       cost: w.cost === null ? undefined : { usd: w.cost ?? 3.5 },
-    },
-  }))
+    } }
+  })
   on('session.model', () => ({ value: state.usage.model }))
   on('session.root', () => ({ value: state.root }))
   on('session.cwd', () => ({ value: state.root }))
@@ -153,6 +169,7 @@ const engine = (on: On, w: World = {}) => {
     return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: state.usage }
   })
   on('prompt.submit', (_, e) => ({ text: e.text }))
+  on('session.measure', (_, e) => ({ changed: [...e.changed] }))
   on('classic.SessionStart', () => ({}))
   on('classic.PostModelSwitch', () => ({}))
   return { seen, state, store, ...versioned }
@@ -190,7 +207,7 @@ const expectTidy = (line: string) => {
 
 const texts = async (ui: { findAll: (q: { type: 'Text' }) => Promise<Array<{ text: string }>> }) => (await ui.findAll({ type: 'Text' })).map(t => t.text)
 
-type Tab = 'now' | 'context' | 'cost' | 'timeline' | 'settings'
+type Tab = 'now' | 'context' | 'cost' | 'settings'
 /** The pane mounted and switched to one tab, as a person pressing the tab button does. */
 const paneAt = async ($: $T, tab: Tab, columns = 60, surface: 'terminal' | 'desktop' | 'vscode' | 'mobile' = 'desktop') => {
   const ui = await $.ui.mount({ ...pane(columns), surface })
@@ -229,19 +246,27 @@ test('before the first reply the band waits, tidy, with no figures it does not h
     // The limits and the live context are known before any reply; the cache figures are not.
     for (const none of ['Next', 'Cold', 'Warm', 'Compact']) expect(line).not.toContain(none)
     expect(line).toContain('Weekly 88% 2d 4h')
-    expect(line).toContain('Context 300k 30%')
+    expect(line).toContain('Context 300k/1M')
     expect(hasDetails).toBe(true)
   }
 })
 
-test('a warm cache reads exactly as expected, in reading order', async ($, on) => {
+test('a warm cache reads exactly as expected, in reading order: the cache, the limits with their reset, the context out of the window', async ($, on) => {
   engine(on)
   mock.clock(on, { now: NOW })
   await start($)
   await step($)
   const { line } = await bandLine($)
   expectTidy(line)
-  expect(line).toBe(['● Cache Warm 1h 00m left', 'Next $0.06', 'A', '5-Hour 42% 3h 10m', 'Weekly 88% 2d 4h', 'Context 301k 30%'].join(SEP))
+  expect(line).toBe(['● Cache Warm 1h 00m left', '5-Hour 42% 3h 10m', 'Weekly 88% 2d 4h', 'Context 301k/1M', 'A'].join(SEP))
+})
+
+test('the old default band, in the settings or kept for the account, reads as the new default', { options: { bandFields: 'Cache,  next, ACCOUNT, 5h, 7d, spend, context, compact' } }, async ($, on) => {
+  engine(on, { store: { layout: { band: ['cache', 'next', 'account', '5h', '7d', 'spend', 'context', 'compact'] } } })
+  mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  expect((await bandLine($)).line).toBe(['● Cache Warm 1h 00m left', '5-Hour 42% 3h 10m', 'Weekly 88% 2d 4h', 'Context 301k/1M', 'A'].join(SEP))
 })
 
 test('the band shows the other fields on request, in the order asked', { options: { bandFields: 'cache, next, ifcold, context, hit, 5h, 7d, spend, session' } }, async ($, on) => {
@@ -256,7 +281,7 @@ test('the band shows the other fields on request, in the order asked', { options
       '● Cache Warm 1h 00m left',
       'Next $0.06',
       'If Cold $2.41',
-      'Context 301k 30%',
+      'Context 301k/1M',
       'Hit Rate 96%',
       '5-Hour 42% 3h 10m',
       'Weekly 88% 2d 4h',
@@ -321,7 +346,7 @@ test('the ttl setting wins over the engine clock and the guess', { options: { tt
   expect((await bandLine($)).line).toContain('Warm 5m left')
 })
 
-test('auto uses the live cache clock and prices the reported prefix separately from context', { options: { guard: 'confirm' } }, async ($, on) => {
+test('auto uses the live cache clock and prices the reported prefix separately from context', { options: { ...FULL_BAND.options, guard: 'confirm' } }, async ($, on) => {
   const { state } = engine(on)
   mock.clock(on, { now: NOW })
   await start($)
@@ -330,7 +355,7 @@ test('auto uses the live cache clock and prices the reported prefix separately f
   const { line } = await bandLine($)
   expect(line).toContain('Warm 2m left')
   expect(line).toContain('Next $0.03')
-  expect(line).toContain('Context 301k')
+  expect(line).toContain('Context 301k/1M')
   state.promptCache.isWarm = false
   expect((await send($, 'go')).drop).toContain('~150k tokens on Opus 5.5 for $0.75')
   state.promptCache.isWarm = true
@@ -360,7 +385,7 @@ test('in the last ten minutes the countdown turns to a warning', async ($, on) =
   await ui.unmount()
 })
 
-test('a cold cache shows the idle time and the re-cache price, and no warm figures', async ($, on) => {
+test('a cold cache shows the idle time and the re-cache price, and no warm figures', FULL_BAND, async ($, on) => {
   engine(on)
   const clock = mock.clock(on, { now: NOW })
   await start($)
@@ -374,7 +399,7 @@ test('a cold cache shows the idle time and the re-cache price, and no warm figur
   expect(line).not.toContain('left')
 })
 
-test('a model switch makes the cache cold at once, priced on the new model, until its first reply', { options: { guard: 'confirm' } }, async ($, on) => {
+test('a model switch makes the cache cold at once, priced on the new model, until its first reply', { options: { ...FULL_BAND.options, guard: 'confirm' } }, async ($, on) => {
   const { state } = engine(on)
   mock.clock(on, { now: NOW })
   await start($)
@@ -406,7 +431,7 @@ test('a switch to the same model changes nothing', async ($, on) => {
   expect((await bandLine($)).line).toContain('Cache Warm')
 })
 
-test('a model the price table does not know shows no prices, never n/a, and is named from its id', { options: { guard: 'confirm' } }, async ($, on) => {
+test('a model the price table does not know shows no prices, never n/a, and is named from its id', { options: { ...FULL_BAND.options, guard: 'confirm' } }, async ($, on) => {
   engine(on, { usage: { ...OPUS, model: 'claude-opus-5-1' } })
   const clock = mock.clock(on, { now: NOW })
   await start($)
@@ -416,7 +441,7 @@ test('a model the price table does not know shows no prices, never n/a, and is n
   expect(line).not.toContain('Next')
   expect(line).not.toContain('If Cold')
   expect(line).not.toContain('n/a')
-  expect(line).toContain('Context 301k 30%')
+  expect(line).toContain('Context 301k/1M')
   const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: 'Opus 5.1' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /Not in the price table/ })).toBeDefined()
@@ -449,7 +474,7 @@ test('/clear starts over: no state, no session figures', async ($, on) => {
   expect(line).not.toContain('Hit Rate')
 })
 
-test('after compaction the cache is cold, compacted, priced from the live context, and the session figures stay', async ($, on) => {
+test('after compaction the cache is cold, compacted, priced from the live context, and the session figures stay', FULL_BAND, async ($, on) => {
   engine(on)
   mock.clock(on, { now: NOW })
   await start($)
@@ -458,7 +483,7 @@ test('after compaction the cache is cold, compacted, priced from the live contex
   const { line } = await bandLine($)
   expectTidy(line)
   // The live context is 300k: written on Opus 5.5 at the 1h rate, $8/MTok.
-  expect(line).toBe(['● Cache Cold After compaction', 'Next $2.40 Re-cache', 'A', '5-Hour 42% 3h 10m', 'Weekly 88% 2d 4h', 'Context 300k 30%'].join(SEP))
+  expect(line).toBe(['● Cache Cold After compaction', 'Next $2.40 Re-cache', 'A', '5-Hour 42% 3h 10m', 'Weekly 88% 2d 4h', 'Context 300k/1M'].join(SEP))
   expect(line).not.toContain('Idle')
   expect(line).not.toContain('Waiting')
   // A just-compacted cache is no reason to compact again.
@@ -573,12 +598,11 @@ test('the pane breaks everything down on every surface and at any width', async 
     now: ['Account', 'Prompt Cache', 'Next Message', 'Usage Limits', 'Opus 5.5', 'Extra High'],
     context: ['Context', 'Auto-Compact', 'Advice'],
     cost: ['This Session', '96%', '2'],
-    timeline: ['Timeline'],
     settings: ['Status Line', 'Keep Warm', 'Cold Send Guard', 'Compact Hint'],
   }
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     for (const columns of [24, 40, 60, 120]) {
-      for (const tab of ['now', 'context', 'cost', 'timeline', 'settings'] as const) {
+      for (const tab of ['now', 'context', 'cost', 'settings'] as const) {
         const ui = await paneAt($, tab, columns, surface)
         const all = await texts(ui)
         for (const want of WANT[tab]) expect([surface, columns, tab, want, all.includes(want)]).toEqual([surface, columns, tab, want, true])
@@ -593,7 +617,7 @@ test('the pane breaks everything down on every surface and at any width', async 
   }
 })
 
-test('the pane opens on Now; /cache settings, cost, context and timeline open it on that tab', async ($, on) => {
+test('the pane opens on Now; /cache settings, cost and context open it on that tab', async ($, on) => {
   engine(on)
   mock.clock(on, { now: NOW })
   await start($)
@@ -603,7 +627,7 @@ test('the pane opens on Now; /cache settings, cost, context and timeline open it
   expect(await first.find({ type: 'Text', text: 'Keep Warm' })).toBeUndefined()
   expect((await first.find({ key: 'tab-now' }))?.props.variant).toBe('primary')
   await first.unmount()
-  for (const [tab, label, card] of [['settings', 'Settings', 'Keep Warm'], ['cost', 'Cost', 'This Session'], ['context', 'Context', 'Auto-Compact'], ['timeline', 'Timeline', 'Timeline']] as const) {
+  for (const [tab, label, card] of [['settings', 'Settings', 'Keep Warm'], ['cost', 'Cost', 'This Session'], ['context', 'Context', 'Auto-Compact']] as const) {
     expect(await cache($, tab)).toBe(`${label} is open in the side pane.`)
     const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
     expect([tab, (await ui.find({ key: `tab-${tab}` }))?.props.variant]).toEqual([tab, 'primary'])
@@ -712,6 +736,17 @@ test('guard off never holds', { options: { guard: 'off' } }, async ($, on) => {
   await step($)
   await clock.advance(2 * HOUR)
   expect((await send($, 'hi')).drop).toBeUndefined()
+})
+
+test('the guard holds a desktop app message (SDK host with a surface), never a plain -p run', { options: { guard: 'confirm' } }, async ($, on) => {
+  const { state } = engine(on)
+  const clock = mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  await clock.advance(2 * HOUR)
+  expect((await send($, 'from the app', 'sdk')).drop).toContain('went cold')
+  state.surfaces = []
+  expect((await send($, 'from a script', 'sdk')).drop).toBeUndefined()
 })
 
 test('the guard switches off and on from the pane and with /cache guard, for this session', { options: { guard: 'confirm' } }, async ($, on) => {
@@ -859,7 +894,7 @@ test('this session wins over the repo, and the repo over the settings', { option
 })
 
 test('Keep Warm kept on for the repo pings in a new session there', async ($, on) => {
-  const { seen } = engine(on, { store: { 'repo:/work/app': { warm: true } } })
+  const { seen } = engine(on, { limits: CALM, store: { 'repo:/work/app': { warm: true } } })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -975,7 +1010,7 @@ test('Keep Warm switches from the pane and with /cache warm', async ($, on) => {
 })
 
 test('Keep Warm pings five minutes before the end, keeps it warm, and stops after its window', { options: { keepWarm: 'on', keepWarmFor: '2h' } }, async ($, on) => {
-  const { seen } = engine(on)
+  const { seen } = engine(on, { limits: CALM })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1000,8 +1035,20 @@ test('Keep Warm pings five minutes before the end, keeps it warm, and stops afte
   await ui.unmount()
 })
 
+test('Keep Warm sends no ping while a usage limit is at 80% or more, and the pane says why', { options: { keepWarm: 'on' } }, async ($, on) => {
+  const { seen } = engine(on, { limits: [FIVE_HOUR, WEEKLY] })
+  const clock = mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  await clock.advance(56 * MIN)
+  expect(seen.forks).toBe(0)
+  const ui = await paneAt($, 'settings')
+  expect(await ui.find({ type: 'Text', text: /^None while a usage limit is at 80% or more/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('a ping that finds the cache gone switches Keep Warm off and says so', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen } = engine(on, { fork: FORK_MISS })
+  const { seen } = engine(on, { limits: CALM, fork: FORK_MISS })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1017,7 +1064,7 @@ test('a ping that finds the cache gone switches Keep Warm off and says so', { op
 })
 
 test('a failed fork backs off and stops after three attempts per expiry', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen, state } = engine(on, { fork: { isAnswered: false, reason: 'nothing-to-fork' } })
+  const { seen, state } = engine(on, { limits: CALM, fork: { isAnswered: false, reason: 'nothing-to-fork' } })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1039,7 +1086,7 @@ test('a failed fork backs off and stops after three attempts per expiry', { opti
 
 test('Keep Warm cancels a due ping if the cache is renewed before the fork', { options: { keepWarm: 'on' } }, async ($, on) => {
   let due = false
-  const { seen } = engine(on, {
+  const { seen } = engine(on, { limits: CALM,
     readCache: () => {
       const expiresAt = NOW + (due ? MIN : 5 * MIN)
       due = false
@@ -1056,7 +1103,7 @@ test('Keep Warm cancels a due ping if the cache is renewed before the fork', { o
 })
 
 test('Keep Warm follows each live expiry once and reports unknown ping cost', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen, state } = engine(on, { usage: { ...OPUS, model: 'unknown' } })
+  const { seen, state } = engine(on, { limits: CALM, usage: { ...OPUS, model: 'unknown' } })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1072,7 +1119,7 @@ test('Keep Warm follows each live expiry once and reports unknown ping cost', { 
 })
 
 test('a main request that starts while a ping is out is measured, and the ping ending later leaves its figures', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen, state, store } = engine(on)
+  const { seen, state, store } = engine(on, { limits: CALM })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1095,7 +1142,7 @@ test('a main request that starts while a ping is out is measured, and the ping e
 })
 
 test('with no known last message the pane waits for one, as the timer does; after it both count the same', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen, state } = engine(on)
+  const { seen, state } = engine(on, { limits: CALM })
   const clock = mock.clock(on, { now: NOW })
   // Vitals joined a session whose cache the engine reports warm for one more minute.
   state.promptCache = { ttl: '5m', isWarm: true, expiresAt: NOW + MIN, recacheTokens: 301_000 }
@@ -1115,7 +1162,7 @@ test('with no known last message the pane waits for one, as the timer does; afte
 })
 
 test('Keep Warm never pings a cache the model switch already lost', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen } = engine(on)
+  const { seen } = engine(on, { limits: CALM })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1126,7 +1173,7 @@ test('Keep Warm never pings a cache the model switch already lost', { options: {
 
 // ── A session that comes back ───────────────────────────────────────────────
 
-test('the last request of each session is kept by session id, and a new start with no facts seeds from it', async ($, on) => {
+test('the last request of each session is kept by session id, and a new start with no facts seeds from it', FULL_BAND, async ($, on) => {
   const other = { lastAt: NOW - 3 * HOUR, ctx: 50_000, window: 200_000, model: 'claude-sonnet-5-5', effort: 'low' }
   const { store } = engine(on, {
     store: { sessions: { 'sess-1': { lastAt: NOW - 20 * MIN, ctx: 301_000, window: 1_000_000, model: 'claude-opus-5-5', effort: 'xhigh' }, 'sess-0': other } },
@@ -1146,11 +1193,11 @@ test('the last request of each session is kept by session id, and a new start wi
   expect(kept['sess-0']).toEqual(other)
 })
 
-test('a session that comes back after the TTL reads cold with its idle time', async ($, on) => {
+test('a session that comes back after the TTL reads cold with its idle time', FULL_BAND, async ($, on) => {
   engine(on, { store: { sessions: { 'sess-1': { lastAt: NOW - 2 * HOUR, ctx: 301_000, window: 1_000_000, model: 'claude-opus-5-5', effort: 'xhigh' } } } })
   mock.clock(on, { now: NOW })
   await start($)
-  expect((await bandLine($)).line).toContain('● Cache Cold Idle 2h 00m  │  Next $2.41 Re-cache')
+  expect((await bandLine($)).line).toContain('● Cache Cold Idle 2h 00m · Next $2.41 Re-cache')
 })
 
 test('a session with nothing kept for its id waits for the first reply', async ($, on) => {
@@ -1162,7 +1209,7 @@ test('a session with nothing kept for its id waits for the first reply', async (
 
 // ── Compacting ──────────────────────────────────────────────────────────────
 
-test('a compaction of the main conversation makes the band read Cold, Compacted; a subagent compaction changes nothing', async ($, on) => {
+test('a compaction of the main conversation makes the band read Cold, Compacted; a subagent compaction changes nothing', FULL_BAND, async ($, on) => {
   engine(on)
   mock.clock(on, { now: NOW })
   await start($)
@@ -1176,6 +1223,71 @@ test('a compaction of the main conversation makes the band read Cold, Compacted;
   await settle($)
   const { line } = await bandLine($)
   expect(line.startsWith(['● Cache Cold After compaction', 'Next $2.40 Re-cache'].join(SEP))).toBe(true)
+})
+
+test('a compaction reads as such for one TTL, then as idle since; a late notice after the first reply changes nothing', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  const messages = (SUMMARY as { messages: unknown[] }).messages
+  await $.session.compact({ trigger: 'manual', messages } as never)
+  expect((await bandLine($)).line).toContain('● Cache Cold After compaction')
+  await clock.advance(HOUR + 5 * MIN)
+  const later = (await bandLine($)).line
+  expect(later).toContain('● Cache Cold Idle 1h 05m')
+  expect(later).not.toContain('After compaction')
+  // The reply to the summary, then the engine's SessionStart(compact) for that same compaction.
+  await step($)
+  await $.classic.SessionStart({ source: 'compact' } as never)
+  expect((await bandLine($)).line).toContain('● Cache Warm 1h 00m left')
+})
+
+test('a compaction removes the session from the kept figures, so a restart does not bring the old context back', async ($, on) => {
+  const { store } = engine(on)
+  mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  await settle($)
+  expect((store.get('sessions') as Record<string, unknown> | undefined)?.['sess-1']).toBeDefined()
+  const messages = (SUMMARY as { messages: unknown[] }).messages
+  await $.session.compact({ trigger: 'auto', messages } as never)
+  await settle($)
+  expect((store.get('sessions') as Record<string, unknown> | undefined)?.['sess-1']).toBeUndefined()
+})
+
+test('a /context reading that started before a compaction and lands after it is refused', async ($, on) => {
+  const { state } = engine(on, { breakdown: BREAKDOWN })
+  const clock = mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  await settle($)
+  // The next tick's reading is slow, and so is the one the compaction asks for.
+  const gate = () => {
+    let open = () => {}
+    const wait = new Promise<void>(r => (open = r))
+    return { open: () => open(), hold: () => wait }
+  }
+  const before = gate()
+  const after = gate()
+  state.holdReadings = [before.hold, after.hold]
+  await clock.advance(15_000)
+  state.breakdown = { ...BREAKDOWN, categories: [cat('System prompt', 20_000), cat('Messages', 5_000), cat('Free space', 975_000, 'free')], mcpTools: [] }
+  await clock.advance(1_000)
+  const messages = (SUMMARY as { messages: unknown[] }).messages
+  const compacting = $.session.compact({ trigger: 'auto', messages } as never)
+  // The old reading lands while the new one is still out: it is older than the compaction, so it is dropped.
+  before.open()
+  await settle($)
+  let ui = await paneAt($, 'context')
+  expect(await texts(ui)).not.toContain('250k')
+  await ui.unmount()
+  after.open()
+  await compacting
+  await settle($)
+  ui = await paneAt($, 'context')
+  expect(await texts(ui)).toContain('25k in the window, estimated as /context')
+  await ui.unmount()
 })
 
 // `/cache compact` cannot compact inside its own command.run hook (the host refuses it under
@@ -1226,7 +1338,7 @@ test('a refused auto-compact switch says why and changes nothing', async ($, on)
   expect(seen.config).toEqual([{ key: 'autoCompact', value: false }])
 })
 
-test('near auto-compact the band hints at compacting, and the Context tab breaks the context down', async ($, on) => {
+test('near auto-compact the band hints at compacting, and the Context tab breaks the context down', FULL_BAND, async ($, on) => {
   const { seen } = engine(on, { breakdown: BREAKDOWN })
   mock.clock(on, { now: NOW })
   await start($)
@@ -1234,7 +1346,7 @@ test('near auto-compact the band hints at compacting, and the Context tab breaks
   await settle($)
   const { line } = await bandLine($)
   expectTidy(line)
-  expect(line.endsWith(['Context 301k 30%', 'Compact auto-compact at 33%'].join(SEP))).toBe(true)
+  expect(line.endsWith(['Context 301k/1M', 'Compact auto-compact at 33%'].join(SEP))).toBe(true)
   const ui = await paneAt($, 'context')
   const all = await texts(ui)
   expect(all).toContain('Compact now: auto-compact at 33%.')
@@ -1255,7 +1367,7 @@ test('near auto-compact the band hints at compacting, and the Context tab breaks
   await ui.unmount()
 })
 
-test('no hint while there is no reason; without a breakdown a cold cache over compactAt gets one', { options: { compactAt: '30' } }, async ($, on) => {
+test('no hint while there is no reason; without a breakdown a cold cache over compactAt gets one', { options: { ...FULL_BAND.options, compactAt: '30' } }, async ($, on) => {
   engine(on)
   const clock = mock.clock(on, { now: NOW })
   await start($)
@@ -1266,7 +1378,7 @@ test('no hint while there is no reason; without a breakdown a cold cache over co
   expect((await bandLine($)).line).toContain('Compact cache cold, context 30%')
 })
 
-test('compactHint off shows no hint, even near auto-compact', { options: { compactHint: 'off' } }, async ($, on) => {
+test('compactHint off shows no hint, even near auto-compact', { options: { ...FULL_BAND.options, compactHint: 'off' } }, async ($, on) => {
   engine(on, { breakdown: BREAKDOWN })
   mock.clock(on, { now: NOW })
   await start($)
@@ -1278,84 +1390,49 @@ test('compactHint off shows no hint, even near auto-compact', { options: { compa
   await ui.unmount()
 })
 
-// ── The timeline ────────────────────────────────────────────────────────────
-
-const prompt = ($: $T, text: string, source?: 'user' | 'system' | 'schedule_wakeup') =>
-  $.classic.UserPromptSubmit({
-    hook_event_name: 'UserPromptSubmit', session_id: 's', transcript_path: '/t', cwd: '/work/app', prompt: text, permission_mode: 'default', ...(source ? { source } : {}),
-  } as never)
-
-test('the timeline records your message and the reply with its time and tools, and the Timeline tab shows them', async ($, on) => {
-  engine(on)
-  const clock = mock.clock(on, { now: NOW })
-  await start($)
-  const empty = await paneAt($, 'timeline')
-  expect(await empty.find({ type: 'Text', text: /^Nothing yet/ })).toBeDefined()
-  await empty.unmount()
-  await prompt($, 'Fix the login\n   bug please')
-  await $.tool.call({ name: 'Read', input: { file_path: '/work/app/a.ts' } } as never)
-  await $.tool.call({ name: 'Grep', input: { pattern: 'login' } } as never)
-  await step($)
-  await clock.advance(42_000)
-  await $.turn.complete({ answer: 'done', durationMs: 42_000, isAborted: false, turnId: 't1', reason: 'answer' })
-  // A prompt nobody typed is no message of yours: it shows under who sent it.
-  await prompt($, 'scheduled check', 'schedule_wakeup')
-  await prompt($, '<system-reminder>Session moved.</system-reminder>', 'system')
-  await prompt($, '<cross-session-message from="uds:/tmp/x.sock">Final names for the plugin</cross-session-message>', 'system')
-  await clock.advance(2 * HOUR)
-  await prompt($, 'back again')
-  expect(await cache($, 'timeline')).toBe('Timeline is open in the side pane.')
-  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
-  const all = await texts(ui)
-  expect(all).toContain('2 messages from you')
-  expect(all).toContain('Fix the login bug please')
-  expect(all).toContain('back again')
-  expect(all).toContain('Claude')
-  expect(all).toContain('  ·  took 42s  ·  2 tools')
-  expect(all).toContain('2h 00m idle before it, the cache had gone cold')
-  // The newest first, and the gap under the message that paid for it.
-  const order = ['back again', '2h 00m idle before it, the cache had gone cold', 'Final names for the plugin', 'scheduled check', 'done', 'Fix the login bug please'].map(t => all.indexOf(t))
-  expect(order).toEqual([...order].sort((a, b) => a - b))
-  expect(order.includes(-1)).toBe(false)
-  expect(all).toContain('Scheduled')
-  expect(all).toContain('scheduled check')
-  expect(all).toContain('App')
-  expect(all).toContain('Session')
-  expect(all).toContain('Final names for the plugin')
-  expect(all.some(t => t.includes('system-reminder') || t.includes('cross-session'))).toBe(false)
-  await ui.unmount()
-})
-
-test('a narrowing band lets the next price go before the context, cold or warm', async ($, on) => {
+test('a narrowing band lets the next price go before the context, cold or warm', FULL_BAND, async ($, on) => {
   engine(on)
   mock.clock(on, { now: NOW })
   await start($)
   await step($)
   await $.classic.SessionStart({ source: 'compact' } as never)
-  // Too narrow for two of its parts: the second limit goes, then the price, and the context stays.
+  // As the room shrinks the price goes before the context, which stays whole while it shows.
   const full = (await bandLine($, 200)).line
-  const { line } = await bandLine($, full.length + 2 + 9 - 30)
-  expectTidy(line)
-  expect(line).toContain('Cache Cold After compaction')
-  // Said shorter first: the context keeps its share, the limit loses its reset time.
-  expect(line).toContain('Context 30%')
-  expect(line).not.toContain('Context 300k')
-  const tighter = (await bandLine($, line.length + 2 + 9 - 12)).line
-  expectTidy(tighter)
-  expect(tighter).toContain('Context')
-  expect(tighter).toContain('30%')
-  expect(tighter).not.toContain('Next')
+  let sawContextAlone = false
+  for (let columns = full.length + 11; columns >= 40; columns -= 2) {
+    const { line } = await bandLine($, columns)
+    expectTidy(line)
+    expect([columns, line.includes('Cache Cold After compaction')]).toEqual([columns, true])
+    if (line.includes('Next')) expect([columns, line.includes('Context 300k/1M')]).toEqual([columns, true])
+    if (line.includes('Context') && !line.includes('Next')) sawContextAlone = true
+    if (line.includes('Context')) expect([columns, line.includes('Context 300k/1M')]).toEqual([columns, true])
+  }
+  expect(sawContextAlone).toBe(true)
 })
 
-test('a long message wraps in the timeline instead of being cut at the pane edge', async ($, on) => {
-  engine(on)
+test('the context counts against the auto-compact window, and a changed window shows at once', async ($, on) => {
+  // Auto-compact window 400K on a 1M model: /context measures against 400K, auto-compact runs at 368K.
+  const { state } = engine(on, { breakdown: { ...BREAKDOWN, maxTokens: 400_000, autoCompactThreshold: 368_000 } })
+  state.window = 400_000
   mock.clock(on, { now: NOW })
   await start($)
-  const long = 'This message is long enough to need more than one line in a narrow pane, and it keeps going for a while.'
-  await prompt($, long)
-  const ui = await paneAt($, 'timeline', 40)
-  const row = await ui.find({ type: 'Text', text: long })
-  expect(row).toBeDefined()
-  expect((row as { props?: { wrap?: string } }).props?.wrap ?? 'wrap').toBe('wrap')
+  await step($)
+  await settle($)
+  const ui = await $.ui.mount({ ...band(), surface: 'desktop' })
+  // 301k of 368k is past 80% of the threshold but under 90%: no warning colour yet.
+  expect((await ui.find({ type: 'Text', text: '301k/400k' }))?.props.color).toBeUndefined()
   await ui.unmount()
+  const ctx = await paneAt($, 'context')
+  expect(await texts(ctx)).toContain('  ·  301k of 400k tokens')
+  expect(await texts(ctx)).toContain('  ·  Runs at 92%, 17 points to go')
+  await ctx.unmount()
+  // The window set back to the model's 1M: the engine reports it, Vitals reads /context again at once.
+  state.window = 1_000_000
+  state.breakdown = { ...BREAKDOWN, maxTokens: 1_000_000, autoCompactThreshold: 920_000 }
+  await $.session.measure({ changed: ['context'], startedAt: 0, context: { tokens: 300_000, window: 1_000_000, percent: 30 }, rateLimits: [] } as never)
+  await settle($)
+  expect((await bandLine($)).line).toContain('Context 301k/1M')
+  const after = await paneAt($, 'context')
+  expect(await texts(after)).toContain('  ·  Runs at 92%, 62 points to go')
+  await after.unmount()
 })

@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { alfredBody } from '../hooks/alfred'
+import { alfredBody, isLoopback } from '../hooks/alfred'
 import { meterApi, setLatest, shareOf } from '../hooks/share'
 import { accountOf, clockOf, lineOf, loginFileOf, parseFields } from '../hooks/fields'
 import type { LineData } from '../hooks/fields'
@@ -62,6 +62,8 @@ const world = (on: On, a: Account = {}) => {
   on('fs.stat', (_, e) => {
     const path = (e as { path: string }).path
     if (a.transcriptAt && path.endsWith('/sess-1.jsonl')) return { value: { kind: 'file', size: 2048, mtimeMs: a.transcriptAt, isLink: false } }
+    // The line files' folder: this user's own, no link.
+    if (path.endsWith('/vitals')) return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false } }
     return { deny: `ENOENT ${path}` }
   })
   on('fs.write', (_, e) => {
@@ -174,14 +176,14 @@ test('a reset reads on the clock in the person zone: the time within a day, the 
 const data = (over: Partial<LineData> = {}): LineData => ({
   label: 'B', email: 'konto-b@example.com', mode: null, style: null, dir: 'app', branch: 'main', model: 'Opus 5.5', effort: 'medium',
   view: viewOf({ lastAt: NOW - 18 * 60_000, ctx: 301_000, window: 1_000_000, model: 'claude-opus-5-5', effort: 'medium' }, NOW, '1h'),
-  switched: false, warmOn: false, requests: 3, hit: 96, context: { tokens: 300_000, window: 1_000_000, percent: 30 }, advice: null,
+  switched: false, warmOn: false, requests: 3, hit: 96, context: { tokens: 300_000, window: 1_000_000, percent: 30 }, autoAt: null, advice: null,
   limits: LIMITS_B, now: NOW, total: 3.5, reset: 'auto', tzMin: 60, ...over,
 })
 
 test('the status line reads as the account line did, every field on request', () => {
   // The bare label, every field split by a middle dot, resets as a countdown.
   expect(lineOf(['account', 'email', 'model', 'effort', '5h', '7d', 'context'], data())).toBe(
-    'B · konto-b@example.com · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 30%',
+    'B · konto-b@example.com · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 301k/1M',
   )
   expect(lineOf(['cache', 'next', 'ifcold', 'hit', 'session', 'dir', 'branch', 'mode'], data({ mode: 'plan' }))).toBe(
     '● Warm 42m · next $0.06 · if cold $2.41 · hit 96% · $3.50 · app · ⎇ main · plan',
@@ -190,8 +192,8 @@ test('the status line reads as the account line did, every field on request', ()
   expect(lineOf(['5h', '7d'], data({ reset: 'clock' }))).toBe('5h 34% (14:40) · 7d 55% (Mon 03:00)')
   expect(lineOf(['7d'], data({ reset: 'both' }))).toBe('7d 55% 1d 14h (Mon 03:00)')
   // The compact hint shows only when there is advice.
-  expect(lineOf(['context', 'compact'], data())).toBe('ctx 30%')
-  expect(lineOf(['context', 'compact'], data({ advice: 'auto-compact at 33%' }))).toBe('ctx 30% · compact?')
+  expect(lineOf(['context', 'compact'], data())).toBe('ctx 301k/1M')
+  expect(lineOf(['context', 'compact'], data({ advice: 'auto-compact at 33%' }))).toBe('ctx 301k/1M · compact?')
   // Nothing true to show is left out, never guessed.
   expect(lineOf(['email', 'style', 'spend', 'account'], data({ email: null }))).toBe('B')
 })
@@ -211,6 +213,20 @@ test('the Alfred reading carries limits, context and model, never the e-mail', (
   expect(alfredBody({ configDir: '', session: 's', model: '', limits: [], context: { window: 0 } })).toBeNull()
 })
 
+test('only this machine counts as Alfred\'s address, read as a URL parser reads it', () => {
+  for (const ok of ['http://127.0.0.1:8765', 'https://localhost/x', 'http://LOCALHOST:8765', 'http://[::1]:8765/']) expect([ok, isLoopback(ok)]).toEqual([ok, true])
+  for (const bad of [
+    'http://evil.com\\@127.0.0.1:8765',
+    'http://user@127.0.0.1:8765',
+    'http://127.0.0.1:8765@evil.com',
+    'http://user:pass@localhost',
+    'http://127.0.0.1.evil.com',
+    'http://localhost.:8765',
+    'ftp://127.0.0.1',
+    'not a url',
+  ]) expect([bad, isLoopback(bad)]).toEqual([bad, false])
+})
+
 // --- the mod ---
 
 /** The account fields the old account line had, pinned so a test can read it. */
@@ -221,14 +237,14 @@ test('each account shows its own figures: B and C never share a line', options(A
   mock.clock(on, { now: NOW })
   await start($)
   const b = seen.status.at(-1)
-  expect(b).toBe('B · konto-b@example.com · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 30%')
+  expect(b).toBe('B · konto-b@example.com · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 300k/1M')
 })
 
 test('account C reads its own folder, e-mail and limits', options(ACCOUNT_LINE), async ($, on) => {
   const seen = world(on, { configDir: `${HOME}/.claude-c`, email: 'konto-c@example.com', limits: LIMITS_C })
   mock.clock(on, { now: NOW })
   await start($)
-  expect(seen.status.at(-1)).toBe('C · konto-c@example.com · Opus 5.5 · medium · 7d 97% 1d 2h · ctx 30%')
+  expect(seen.status.at(-1)).toBe('C · konto-c@example.com · Opus 5.5 · medium · 7d 97% 1d 2h · ctx 300k/1M')
 })
 
 test('in a terminal with the script the line is written for the script, with the default fields, and nothing is pinned', async ($, on) => {
@@ -237,12 +253,12 @@ test('in a terminal with the script the line is written for the script, with the
   await start($, 'terminal')
   expect(seen.status.filter(Boolean)).toEqual([])
   // Before the first reply there is no cache, next price or compact hint to show.
-  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('A · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 30% · ⎇ main')
+  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('A · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 300k/1M · ⎇ main')
   await step($)
   // The next measurement after the reply draws the line again.
   await $.session.measure({ changed: ['context'], startedAt: 0, context: { window: 1_000_000 }, rateLimits: LIMITS_B } as never)
   await settle($)
-  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('A · Opus 5.5 · xhigh · ● Warm 1h 00m · next $0.06 · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 30% · ⎇ main')
+  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('A · Opus 5.5 · xhigh · ● Warm 1h 00m · next $0.06 · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 301k/1M · ⎇ main')
   expect(seen.status.filter(Boolean)).toEqual([])
 })
 
@@ -293,13 +309,13 @@ test('statusLine off pins nothing; on pins it in a terminal with the script too'
   await start($, 'terminal')
   expect(seen.status.filter(Boolean)).toEqual([])
   expect(await cache($, 'line on')).toContain('pinned')
-  expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · ctx 30% · ⎇ main')
+  expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · ctx 300k/1M · ⎇ main')
   await cache($, 'line off')
   expect(seen.status.at(-1)).toBeUndefined()
   expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('')
   await cache($, 'line auto')
   expect(seen.status.at(-1)).toBeUndefined()
-  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('A · Opus 5.5 · medium · ctx 30% · ⎇ main')
+  expect(seen.writes.get('/tmp/t/vitals/sess-1.line')).toBe('A · Opus 5.5 · medium · ctx 300k/1M · ⎇ main')
 })
 
 test('a line file the system cleared comes back, and line off writes its empty file again or says it could not', options({ lineFields: 'model' }), async ($, on) => {
@@ -339,7 +355,7 @@ test('statusLine on in the plugin settings pins the line in the desktop app', op
   const seen = world(on, { limits: LIMITS_B })
   mock.clock(on, { now: NOW })
   await start($)
-  expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 30% · ⎇ main')
+  expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 300k/1M · ⎇ main')
   expect(seen.writes.size).toBe(0)
 })
 
@@ -360,14 +376,14 @@ test('/cache line hide, show and set change the line and stay for the account; r
   mock.clock(on, { now: NOW })
   await start($)
   expect(await cache($, 'line hide email effort')).toBe('The status line shows: account, model, cache, next, 5h, 7d, context, compact, branch.')
-  expect(seen.status.at(-1)).toBe('A · Opus 5.5 · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 30% · ⎇ main')
+  expect(seen.status.at(-1)).toBe('A · Opus 5.5 · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 300k/1M · ⎇ main')
   expect(await cache($, 'line show email')).toContain('compact, branch, email')
   expect(seen.status.at(-1)).toContain('⎇ main · konto-a@example.com')
   expect(await cache($, 'line set 7d account nonsense')).toBe('The status line shows: 7d, account. Not a field: nonsense.')
   expect(seen.status.at(-1)).toBe('7d 55% 1d 14h · A')
   expect(seen.store.get('layout')).toEqual({ band: null, line: ['7d', 'account'], status: null })
   expect(await cache($, 'line reset')).toContain('follows the plugin settings again')
-  expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 30% · ⎇ main')
+  expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 300k/1M · ⎇ main')
 })
 
 test('a stored layout is the next session start', async ($, on) => {
@@ -382,7 +398,7 @@ test('a new session shows the account last known limits before its first reply',
   const seen = world(on, { limits: [], store: { limits: LIMITS_B } })
   mock.clock(on, { now: NOW })
   await start($)
-  expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 30% · ⎇ main')
+  expect(seen.status.at(-1)).toBe('A · Opus 5.5 · medium · 5h 34% 1h 40m · 7d 55% 1d 14h · ctx 300k/1M · ⎇ main')
 })
 
 test('fresh limits are kept for the next session of the account', async ($, on) => {
@@ -416,7 +432,7 @@ test('the band takes its fields from /cache band too', async ($, on) => {
   const ui = await $.ui.mount({ plugin: 'vitals', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 4, bodyColumns: 200, scroll: { offset: 0, bodyRows: 4 }, view: {} } } as never)
   const line = (await ui.findAll({ type: 'Text' })).map(t => t.text).join('')
   await ui.unmount()
-  expect(line.startsWith('A  │  Opus 5.5  │  ● Cache Warm 1h 00m left  │  Weekly 55% 1d 14h')).toBe(true)
+  expect(line.startsWith('A · Opus 5.5 · ● Cache Warm 1h 00m left · Weekly 55% 1d 14h')).toBe(true)
 })
 
 test('/cache fields lists every field and where each list stands', async ($, on) => {
@@ -424,7 +440,7 @@ test('/cache fields lists every field and where each list stands', async ($, on)
   mock.clock(on, { now: NOW })
   await start($)
   const text = await cache($, 'fields')
-  expect(text).toContain('Band:        cache, next, account, 5h, 7d, spend, context, compact\n')
+  expect(text).toContain('Band:        cache, 5h, 7d, spend, context, account\n')
   expect(text).toContain('Status line: account, model, effort, cache, next, 5h, 7d, context, compact, branch, pinned auto\n')
   expect(text).toContain('branch   Git branch')
 })
@@ -435,9 +451,9 @@ test('the permission mode and the output style are read as the engine reports th
   await start($)
   await cache($, 'line set account mode style')
   await $.classic.UserPromptSubmit({ hook_event_name: 'UserPromptSubmit', session_id: 's', transcript_path: '/t', cwd: '/work/app', prompt: 'hi', permission_mode: 'plan' } as never)
-  await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['desktop'], outputStyle: { name: 'Explanatory', isKeepingCodingInstructions: true } } as never)
+  await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['desktop'], tools: [], outputStyle: { name: 'Explanatory', isKeepingCodingInstructions: true } } as never)
   await cache($, 'line show context')
-  expect(seen.status.at(-1)).toBe('A · plan · Style Explanatory · ctx 30%')
+  expect(seen.status.at(-1)).toBe('A · plan · Style Explanatory · ctx 300k/1M')
 })
 
 // --- Alfred ---
@@ -471,6 +487,16 @@ test('with Alfred on the usage goes to the local engine once a minute, with its 
   await $.session.measure({ changed: ['context'], startedAt: 0, context: { window: 1_000_000 }, rateLimits: LIMITS_B } as never)
   await settle($)
   expect(seen.posts.length).toBe(2)
+})
+
+test('an Alfred URL that is not this machine gets nothing, neither the usage nor the token', options({ alfred: 'on', alfredUrl: 'http://alfred.example.com:8765' }), async ($, on) => {
+  const seen = world(on, { limits: LIMITS_B })
+  mock.clock(on, { now: NOW })
+  await start($)
+  await settle($)
+  await $.session.measure({ changed: ['rateLimits'], startedAt: 0, context: { window: 1_000_000 }, rateLimits: LIMITS_B } as never)
+  await settle($)
+  expect(seen.posts.length).toBe(0)
 })
 
 test('an Alfred that is down never holds the session, and the pane says so', options({ alfred: 'on' }), async ($, on) => {
@@ -509,16 +535,16 @@ test('with one account on the machine its name is left out; /vitals account name
   const seen = world(on, { siblings: [] })
   mock.clock(on, { now: NOW })
   await start($)
-  expect(seen.status.at(-1)).toBe('konto-a@example.com · Opus 5.5 · medium · ctx 30%')
+  expect(seen.status.at(-1)).toBe('konto-a@example.com · Opus 5.5 · medium · ctx 300k/1M')
   expect(await cache($, 'account')).toContain('the only account here')
   expect(await cache($, 'account')).toContain('ID     .claude')
   expect(await cache($, 'account Work Laptop')).toBe('This account (.claude) is now Work Laptop, in every session on it.')
   await settle($)
-  expect(seen.status.at(-1)).toBe('Work Laptop · konto-a@example.com · Opus 5.5 · medium · ctx 30%')
+  expect(seen.status.at(-1)).toBe('Work Laptop · konto-a@example.com · Opus 5.5 · medium · ctx 300k/1M')
   expect(seen.store.get('account')).toEqual({ label: 'Work Laptop', auto: 'A' })
   expect(await cache($, 'account reset')).toContain('the only account here')
   await settle($)
-  expect(seen.status.at(-1)).toBe('konto-a@example.com · Opus 5.5 · medium · ctx 30%')
+  expect(seen.status.at(-1)).toBe('konto-a@example.com · Opus 5.5 · medium · ctx 300k/1M')
 })
 
 test('a session Vitals joins late reads its cache from when the transcript was last written', options({ statusLine: 'on', lineFields: 'cache, context' }), async ($, on) => {
@@ -527,7 +553,7 @@ test('a session Vitals joins late reads its cache from when the transcript was l
   mock.clock(on, { now: NOW })
   await start($)
   await settle($)
-  expect(seen.status.at(-1)).toBe('● Warm 40m · ctx 30%')
+  expect(seen.status.at(-1)).toBe('● Warm 40m · ctx 300k/1M')
 })
 
 test('a renamed account keeps its automatic label beside the name; a rename made in another session is followed; Reset hands it back', options({ statusLine: 'on', lineFields: 'account, model' }), async ($, on) => {

@@ -2,7 +2,7 @@
 
 **The session's vital signs for Claude Code**, in one compact row above the prompt: is the prompt cache still warm, how much of your usage limits is left and when they reset, and how full the context is against the window Claude Code compacts at (`Context 197k/400k`). What the next message costs and whether now is a good moment to compact are one field or one click away, in the side pane.
 
-[![Version](https://img.shields.io/badge/version-0.7.3-10b981)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.8.0-10b981)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-2.1.287%2B-18181b)](https://github.com/anthropics/claude-code)
 

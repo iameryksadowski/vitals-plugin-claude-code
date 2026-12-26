@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-26
+
 ### Changed
 
 - The band is compact by default: `cache, 5h, 7d, spend, context, account`. The cache first, then the usage limits with their reset, then the context. The next message cost and the compact hint stay one `/vitals band show next compact` away (and in the status line by default).

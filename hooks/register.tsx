@@ -28,6 +28,8 @@ const TITLE = 'Vitals'
 /** How often the band redraws, so the countdown and the warm-to-cold flip stay current. */
 const TICK_MS = 15_000
 const MAX_PING_ATTEMPTS = 3
+/** After a refused /vitals compact with no end of turn, the last try comes this much later. */
+const COMPACT_RETRY_MS = 5_000
 /** Keep Warm sends no ping while the 5-hour or weekly limit is used this far (percent). */
 const PING_LIMIT_AT = 80
 const ARGS = '[now|context|cost|settings] | account [name|reset] | compact | autocompact [on|off] | [warm|guard] [on|off] | [warm|guard] repo [on|off|reset] | [band|line] [show|hide|set|reset] [fields] | line [on|off|auto] | fields'
@@ -132,8 +134,6 @@ type Mem = {
   acked: string | null
   /** When this session last saw its main conversation compacted (0: never). */
   lastCompactAt: number
-  /** Whether a person drives the session (terminal or desktop app), not a script. */
-  interactive: boolean
   /** Whether the Alfred URL was already reported as not local. */
   alfredWarned: boolean
 }
@@ -210,9 +210,11 @@ async function snapshot($: EngineInterface, cfg: Settings, measurement?: Session
     view = viewOf({ lastAt: Math.max(1, lastAt), ctx: tokens, window: live.window, model, effort: me.effort }, now, ttl, cache)
     if (!since && !cache?.expiresAt && view.state === 'cold') view.why = 'unknown'
   }
-  if (view.state === 'none' && (wasCompacted || st.requests > 0) && tokens) {
+  if (view.state === 'none' && (wasCompacted || (st.requests > 0 && tokens))) {
     const model = me.model ?? st.last?.model ?? (await $.session.model().catch(() => null))
-    const cold = viewOf({ lastAt: 1, ctx: tokens, window: live.window, model, effort: me.effort }, now, ttl)
+    // Right after a compaction the summary's size may not be known yet: cold all the same, with no price.
+    const sized = viewOf({ lastAt: 1, ctx: tokens, window: live.window, model, effort: me.effort }, now, ttl)
+    const cold = tokens ? sized : { ...sized, warm: null, cold: null }
     // Within one TTL of a compaction its summary is what goes cold; after that the time idle since it says more.
     const recent = compactedAt != null && now - compactedAt < TTL_MS[ttl]
     view = compactedAt != null && !recent
@@ -507,11 +509,7 @@ async function refreshContext($: EngineInterface, force = false): Promise<void> 
   try {
     const now = await $.clock.now()
     const had = await read($, ctxinfo)
-    if (!force && had && now - had.at < CTX_EVERY_MS) {
-      // The window setting changed (/autocompact, the desktop app's Auto-compact selector): read again now.
-      const live = (await $.session.usage()).context.window
-      if (!live || live === had.live) return
-    }
+    if (!force && had && now - had.at < CTX_EVERY_MS) return
     const u = await $.session.usage({ breakdown: 'summary' })
     const b = u.context.breakdown
     if (!b) {
@@ -578,7 +576,9 @@ async function markCompacted($: EngineInterface, mem: Mem, at: number): Promise<
   mem.lastCompactAt = at
   await update($, facts, () => null)
   await update($, compacted, () => at)
-  await update($, ctxinfo, () => null)
+  // The old conversation's reading goes; its window stays known. Dated at the compaction, so a reading
+  // that started before it and lands later is refused as older.
+  await update($, ctxinfo, old => (old ? { ...old, at, total: 0, categories: [], deferred: 0, buffer: 0, mcp: [] } : null))
   await update($, warm, w => ({ ...w, warmUntil: 0 }))
   await keepLast($, null)
   // The reading of the conversation after it, so the band's context comes back at once.
@@ -980,8 +980,20 @@ async function answerCommand($: EngineInterface, e: CommandRunInput, cfg: Settin
     mem.compactPending = true
     try {
       $.clock.after(300, () => {
-        // Refused here, it stays pending and the end of the turn tries again, which then says how it went.
-        if (mem.compactPending) void compactNow($, mem, false).then(t => (mem.compactPending ? undefined : $.ui.toast(t)))
+        // Refused here, it stays pending: the end of the turn tries again, or failing that one last try in a few seconds,
+        // and either says how it went.
+        if (mem.compactPending) {
+          void compactNow($, mem, false).then(t => {
+            if (!mem.compactPending) return $.ui.toast(t)
+            try {
+              $.clock.after(COMPACT_RETRY_MS, () => {
+                if (mem.compactPending) void compactNow($, mem).then(r => $.ui.toast(r))
+              })
+            } catch {
+              // no timer here: the end of the turn still tries
+            }
+          })
+        }
       })
     } catch {
       // no timer here: the end of the turn runs it
@@ -1072,11 +1084,10 @@ export const register: Register = (on, options) => {
     },
   }
   const run: PingRun = { busy: false }
-  const mem: Mem = { pinned: undefined, alfredAt: 0, token: null, compactPending: false, acked: null, lastCompactAt: 0, interactive: true, alfredWarned: false }
+  const mem: Mem = { pinned: undefined, alfredAt: 0, token: null, compactPending: false, acked: null, lastCompactAt: 0, alfredWarned: false }
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
-    mem.interactive = e.isInteractive
     // The command and the timer first: whatever fails below, /vitals and the band still work.
     await $.command.register({
       name: 'vitals',
@@ -1194,11 +1205,9 @@ export const register: Register = (on, options) => {
     } else if (e.source === 'compact') {
       // This can arrive after the first reply to the summary: a request that started since the compaction
       // already wrote its cache, and its figures stay.
-      // The compaction session.compact saw, if it did; this notice is its last word on it.
-      const at = mem.lastCompactAt || (await $.clock.now())
-      mem.lastCompactAt = 0
-      const f = await read($, facts)
-      if (!f || f.lastAt <= at) await markCompacted($, mem, at)
+      // session.compact (or Vitals' own compaction) already marked this one, and a reply since may have
+      // cleared it: the notice marks a compaction only when nothing else did.
+      if (!mem.lastCompactAt) await markCompacted($, mem, await $.clock.now())
       mem.lastCompactAt = 0
       await update($, engine, g => ({ ...g, switchedTo: null }))
       await update($, resumed, () => null)
@@ -1309,8 +1318,9 @@ export const register: Register = (on, options) => {
     if (guard === 'off') return next(e)
     const kind = e.origin?.kind
     // A person's own message: typed at the terminal, through Remote Control, or in the desktop app, whose
-    // prompts come through the SDK host. A script's `claude -p` is SDK too, but not interactive.
-    if (kind && kind !== 'composer' && kind !== 'bridge' && !(kind === 'sdk' && mem.interactive)) return next(e)
+    // prompts come through the SDK host. A plain `claude -p` run is SDK too, and draws on no surface.
+    if (kind && kind !== 'composer' && kind !== 'bridge' && kind !== 'sdk') return next(e)
+    if (kind === 'sdk' && (await $.session.surfaces().catch(() => [])).length === 0) return next(e)
     if (e.command || e.text.trimStart().startsWith('/')) return next(e)
     // The same reading the band shows, so a session Vitals joined late (no facts of its own yet) is guarded too.
     // Right after a compaction the next request writes the summary, which is no cold re-write.

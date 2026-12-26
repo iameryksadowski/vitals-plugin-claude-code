@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { alfredBody } from '../hooks/alfred'
+import { alfredBody, isLoopback } from '../hooks/alfred'
 import { meterApi, setLatest, shareOf } from '../hooks/share'
 import { accountOf, clockOf, lineOf, loginFileOf, parseFields } from '../hooks/fields'
 import type { LineData } from '../hooks/fields'
@@ -211,6 +211,20 @@ test('the Alfred reading carries limits, context and model, never the e-mail', (
   })
   expect(JSON.stringify(body)).not.toContain('@')
   expect(alfredBody({ configDir: '', session: 's', model: '', limits: [], context: { window: 0 } })).toBeNull()
+})
+
+test('only this machine counts as Alfred\'s address, read as a URL parser reads it', () => {
+  for (const ok of ['http://127.0.0.1:8765', 'https://localhost/x', 'http://LOCALHOST:8765', 'http://[::1]:8765/']) expect([ok, isLoopback(ok)]).toEqual([ok, true])
+  for (const bad of [
+    'http://evil.com\\@127.0.0.1:8765',
+    'http://user@127.0.0.1:8765',
+    'http://127.0.0.1:8765@evil.com',
+    'http://user:pass@localhost',
+    'http://127.0.0.1.evil.com',
+    'http://localhost.:8765',
+    'ftp://127.0.0.1',
+    'not a url',
+  ]) expect([bad, isLoopback(bad)]).toEqual([bad, false])
 })
 
 // --- the mod ---

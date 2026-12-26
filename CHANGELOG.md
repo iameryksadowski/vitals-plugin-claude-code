@@ -21,9 +21,9 @@ All notable changes to this project are documented here. The format follows [Kee
 - A restart after a compaction brought back the context from before it: every compaction now removes the session from the kept figures, and drops the /context reading of the old conversation.
 - The kept figures of all sessions were read and written whole, so two sessions could drop each other's entry. Only this session's entry changes now, over the newest record.
 - After a Keep Warm ping kept the cache warm, the band and the cold send guard still followed the engine's older expiry and could say Cold. The ping's own expiry counts now.
-- The cold send guard let every message in the desktop app through, as its prompts come from the SDK host. It now holds them as it does at the terminal; scripts (`claude -p`) and automated prompts are still never held.
-- A refused first `/vitals compact` attempt cancelled the retry at the end of the turn. It stays pending until that retry.
-- Overlapping /context readings could put an older one back. A desktop change of the auto-compact window shows within one tick (15 seconds).
+- The cold send guard let every message in the desktop app through, as its prompts come from the SDK host. It now holds them as it does at the terminal (an SDK prompt in a session that draws on a surface); a plain `claude -p` run and automated prompts are still never held.
+- A refused first `/vitals compact` attempt cancelled the retry at the end of the turn. It stays pending: the end of the turn tries again, or one last try follows five seconds later, and either says how it went.
+- Overlapping /context readings could put an older one back, also one started before a compaction. Right after a compaction with no size known yet, the band says Cold After compaction instead of waiting for the first reply. A desktop change of the auto-compact window shows within one tick (15 seconds).
 - The Alfred reading carried the model's window, not the one the band shows. It sends the same window and share now. A token missing at the first send was never read again; it is now, and after a 401 or 403.
 - A failing part of the session start (a store, the usage reading, the account's files or git) could leave `/vitals` unregistered and the band without its timer. They come first now, and the account and branch load without holding up the start.
 - The window followed the first one a session saw. After the auto-compact window changed (`/autocompact`, the `/config` Auto-compact window row, the desktop app's Auto-compact selector), the band, the pane, the status line and the compact hint kept the old window. The window auto-compact counts against now wins, and all four read the same window and threshold.
@@ -31,7 +31,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Security
 
-- The Alfred send goes only to this machine: with an `alfredUrl` or `ALFRED_URL` whose host is not `127.0.0.1`, `::1` or `localhost`, nothing is sent, neither the reading nor the local or bearer token.
+- The Alfred send goes only to this machine: with an `alfredUrl` or `ALFRED_URL` whose host is not `127.0.0.1`, `::1` or `localhost`, nothing is sent, neither the reading nor the local or bearer token. The URL is read as a URL parser reads it (a backslash, a user name, `127.0.0.1.evil.com` do not pass).
 - The status line's folder in the temporary directory is made for this user alone (0700), and one that is a link or not a folder turns the line files off.
 
 ### Removed

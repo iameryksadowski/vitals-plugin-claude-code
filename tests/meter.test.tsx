@@ -105,21 +105,30 @@ const engine = (on: On, w: World = {}) => {
     compact: w.compact ?? SUMMARY,
     /** Holds the fork's answer until it resolves, as a slow API reply does. */
     hold: null as (() => Promise<void>) | null,
+    /** Holds the next /context readings' answers, each read as it stood when asked, as slow readings do. */
+    holdReadings: [] as Array<() => Promise<void>>,
+    /** Where the session draws: the desktop app; empty for a plain -p run. */
+    surfaces: ['desktop'] as string[],
   }
-  on('session.usage', (_, e) => ({
-    value: {
+  on('session.surfaces', () => ({ value: state.surfaces as never }))
+  on('session.usage', async (_, e) => {
+    const asked = (e as { breakdown?: string } | undefined)?.breakdown
+    const breakdown = state.breakdown
+    const hold = asked ? state.holdReadings.shift() : undefined
+    if (hold) await hold()
+    return { value: {
       startedAt: 0,
       context: {
         tokens: 300_000,
         window: state.window,
         percent: Math.round((300_000 / state.window) * 100),
-        ...((e as { breakdown?: string } | undefined)?.breakdown && state.breakdown ? { breakdown: state.breakdown as never } : {}),
+        ...(asked && breakdown ? { breakdown: breakdown as never } : {}),
       },
       rateLimits: state.limits,
       promptCache: w.readCache?.() ?? state.promptCache,
       cost: w.cost === null ? undefined : { usd: w.cost ?? 3.5 },
-    },
-  }))
+    } }
+  })
   on('session.model', () => ({ value: state.usage.model }))
   on('session.root', () => ({ value: state.root }))
   on('session.cwd', () => ({ value: state.root }))
@@ -729,6 +738,17 @@ test('guard off never holds', { options: { guard: 'off' } }, async ($, on) => {
   expect((await send($, 'hi')).drop).toBeUndefined()
 })
 
+test('the guard holds a desktop app message (SDK host with a surface), never a plain -p run', { options: { guard: 'confirm' } }, async ($, on) => {
+  const { state } = engine(on)
+  const clock = mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  await clock.advance(2 * HOUR)
+  expect((await send($, 'from the app', 'sdk')).drop).toContain('went cold')
+  state.surfaces = []
+  expect((await send($, 'from a script', 'sdk')).drop).toBeUndefined()
+})
+
 test('the guard switches off and on from the pane and with /cache guard, for this session', { options: { guard: 'confirm' } }, async ($, on) => {
   engine(on)
   const clock = mock.clock(on, { now: NOW })
@@ -1234,6 +1254,40 @@ test('a compaction removes the session from the kept figures, so a restart does 
   await $.session.compact({ trigger: 'auto', messages } as never)
   await settle($)
   expect((store.get('sessions') as Record<string, unknown> | undefined)?.['sess-1']).toBeUndefined()
+})
+
+test('a /context reading that started before a compaction and lands after it is refused', async ($, on) => {
+  const { state } = engine(on, { breakdown: BREAKDOWN })
+  const clock = mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  await settle($)
+  // The next tick's reading is slow, and so is the one the compaction asks for.
+  const gate = () => {
+    let open = () => {}
+    const wait = new Promise<void>(r => (open = r))
+    return { open: () => open(), hold: () => wait }
+  }
+  const before = gate()
+  const after = gate()
+  state.holdReadings = [before.hold, after.hold]
+  await clock.advance(15_000)
+  state.breakdown = { ...BREAKDOWN, categories: [cat('System prompt', 20_000), cat('Messages', 5_000), cat('Free space', 975_000, 'free')], mcpTools: [] }
+  await clock.advance(1_000)
+  const messages = (SUMMARY as { messages: unknown[] }).messages
+  const compacting = $.session.compact({ trigger: 'auto', messages } as never)
+  // The old reading lands while the new one is still out: it is older than the compaction, so it is dropped.
+  before.open()
+  await settle($)
+  let ui = await paneAt($, 'context')
+  expect(await texts(ui)).not.toContain('250k')
+  await ui.unmount()
+  after.open()
+  await compacting
+  await settle($)
+  ui = await paneAt($, 'context')
+  expect(await texts(ui)).toContain('25k in the window, estimated as /context')
+  await ui.unmount()
 })
 
 // `/cache compact` cannot compact inside its own command.run hook (the host refuses it under

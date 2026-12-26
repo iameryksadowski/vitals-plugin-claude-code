@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 
 import { viewOf } from '../hooks/cache'
 import type { CacheView } from '../hooks/cache'
-import { adviceOf, autoPct, mcpLabel, sharePct, splitRows } from '../hooks/context'
+import { adviceOf, autoPct, effectiveContext, mcpLabel, sharePct, splitRows } from '../hooks/context'
 import type { CompactFacts } from '../hooks/context'
 
 const NOW = Date.parse('2026-11-14T12:00:00Z')
@@ -89,4 +89,17 @@ test('an MCP server reads by its name; a connector named by an id reads by its t
   const mixed = ['image_crop', 'image_blur', 'asset_search', 'pdf_split', 'font_search'].map(t => `mcp__019d6fa9-a44e-4212-9a9b-1a15dcb43fb2__${t}`)
   expect(mcpLabel('019d6fa9-a44e-4212-9a9b-1a15dcb43fb2', mixed)).toBe('image, asset, pdf (019d6fa9)')
   expect(mcpLabel('019d6fa9-a44e-4212-9a9b-1a15dcb43fb2', [])).toBe('Connector 019d6fa9')
+})
+
+test('the window is the one auto-compact counts against, until the live window moves away from it', () => {
+  const live = { tokens: 200_000, window: 1_000_000, percent: 20 }
+  // A 400K auto-compact window on a 1M model: /context measures against 400K.
+  const set = effectiveContext(live, { window: 400_000, live: 1_000_000, autoOn: true, threshold: 368_000 })
+  expect(set).toEqual({ context: { tokens: 200_000, window: 400_000, percent: 50 }, autoOn: true, threshold: 368_000, stale: false })
+  expect(autoPct(set)).toBe(92)
+  // The live window changed since that reading: it counts, and the old threshold is not trusted.
+  const moved = effectiveContext({ ...live, window: 400_000 }, { window: 1_000_000, live: 1_000_000, autoOn: true, threshold: 920_000 })
+  expect(moved).toEqual({ context: { tokens: 200_000, window: 400_000, percent: 50 }, autoOn: true, threshold: null, stale: true })
+  // No reading yet: the live figures as the engine gave them.
+  expect(effectiveContext(live, null)).toEqual({ context: live, autoOn: null, threshold: null, stale: false })
 })

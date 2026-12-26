@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- The band is compact by default: `cache, 5h, 7d, spend, context, account`. The cache first, then the usage limits with their reset, then the context. The next message cost and the compact hint stay one `/vitals band show next compact` away (and in the status line by default).
+- The context reads as tokens out of the window, `Context 197k/400k` in the band and `ctx 197k/400k` in the status line, yellow at 90% of the auto-compact threshold and red at or past it.
+- The /context reading is taken every 30 seconds (was a minute), and at once when the live window moves.
+
+### Fixed
+
+- The window followed the first one a session saw. After the auto-compact window changed (`/autocompact`, the `/config` Auto-compact window row, the desktop app's Auto-compact selector), the band, the pane, the status line and the compact hint kept the old window. The window auto-compact counts against now wins, and all four read the same window and threshold.
+- A change of auto-compact or its window in `/config` shows at once, not at the next reading.
+
+### Removed
+
+- The Timeline tab and `/vitals timeline`. The pane has four tabs: Now, Context, Cost and Settings. Nothing about your messages is kept any more.
+
 ## [0.7.3] - 2026-12-18
 
 ### Fixed

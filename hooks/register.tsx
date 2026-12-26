@@ -2,10 +2,9 @@ import { atom, read, update } from 'claude-code'
 import type { CommandRunInput, EngineInterface, Register, RenderChildren, SessionMeasureInput } from 'claude-code'
 
 import { meterApi, setLatest, shareOf } from './share'
-import type { AlfredSend, CacheFacts, ContextInfo, EngineCache, KeepWarm, Layout, Limit, PaneTab, RepoPrefs, Stats, TimelineEntry, Who } from '../types'
+import type { AlfredSend, CacheFacts, ContextInfo, EngineCache, KeepWarm, Layout, Limit, PaneTab, RepoPrefs, Stats, Who } from '../types'
 import { ALFRED_EVERY_MS, alfredBody, homePath } from './alfred'
-import { adviceOf, autoPct, mcpLabel, sharePct, splitRows } from './context'
-import { WHO_NAME, firstLine, plain, promptEntry, stampOf } from './timeline'
+import { adviceOf, autoPct, effectiveContext, mcpLabel, sharePct, splitRows } from './context'
 import { SEP, fit, spaced } from './band'
 import type { Segment } from './band'
 import {
@@ -29,7 +28,7 @@ const TITLE = 'Vitals'
 /** How often the band redraws, so the countdown and the warm-to-cold flip stay current. */
 const TICK_MS = 15_000
 const MAX_PING_ATTEMPTS = 3
-const ARGS = '[now|context|cost|timeline|settings] | account [name|reset] | compact | autocompact [on|off] | [warm|guard] [on|off] | [warm|guard] repo [on|off|reset] | [band|line] [show|hide|set|reset] [fields] | line [on|off|auto] | fields'
+const ARGS = '[now|context|cost|settings] | account [name|reset] | compact | autocompact [on|off] | [warm|guard] [on|off] | [warm|guard] repo [on|off|reset] | [band|line] [show|hide|set|reset] [fields] | line [on|off|auto] | fields'
 /** The fork Keep Warm sends: the session's own prefix plus this, so the reply stays one word. */
 const PING = 'Cache keep-alive ping from the Vitals plugin. Reply with the single word OK and nothing else.'
 
@@ -54,20 +53,15 @@ const layout = atom({ plugin: 'vitals', key: 'layout' } as const, EMPTY_LAYOUT, 
 const EMPTY_ALFRED: AlfredSend = { at: 0, ok: false, status: 0, error: null, sent: 0 }
 const alfred = atom({ plugin: 'vitals', key: 'alfred' } as const, EMPTY_ALFRED, { shape: 'alfred-1' })
 const compacted = atom({ plugin: 'vitals', key: 'compacted' } as const, false, { shape: 'compacted-1' })
-const timeline = atom({ plugin: 'vitals', key: 'timeline' } as const, [] as TimelineEntry[], { shape: 'timeline-2' })
-const ctxinfo = atom({ plugin: 'vitals', key: 'ctxinfo' } as const, null as ContextInfo | null, { shape: 'ctxinfo-2' })
+const ctxinfo = atom({ plugin: 'vitals', key: 'ctxinfo' } as const, null as ContextInfo | null, { shape: 'ctxinfo-3' })
 /** When the transcript was last written, for a session Vitals joined late (a reload, an install mid-session). */
 const resumed = atom({ plugin: 'vitals', key: 'resumed' } as const, null as number | null, { shape: 'resumed-1' })
-const tab = atom({ plugin: 'vitals', key: 'tab' } as const, 'now' as PaneTab, { shape: 'tab-1' })
+const tab = atom({ plugin: 'vitals', key: 'tab' } as const, 'now' as PaneTab, { shape: 'tab-2' })
 const TABS: ReadonlyArray<{ id: PaneTab; label: string }> = [
-  { id: 'now', label: 'Now' }, { id: 'context', label: 'Context' }, { id: 'cost', label: 'Cost' }, { id: 'timeline', label: 'Timeline' }, { id: 'settings', label: 'Settings' },
+  { id: 'now', label: 'Now' }, { id: 'context', label: 'Context' }, { id: 'cost', label: 'Cost' }, { id: 'settings', label: 'Settings' },
 ]
-/** Entries the timeline keeps: the newest. */
-const TIMELINE_MAX = 80
-/** Entries the pane lists, the newest first. */
-const TIMELINE_SHOWN = 30
 /** How often the /context-style breakdown is read again, at most. */
-const CTX_EVERY_MS = 60_000
+const CTX_EVERY_MS = 30_000
 /** The last request of each recent session, so a session that comes back knows how long the cache has been idle. */
 const SESSIONS_KEY = 'sessions'
 const SESSIONS_MAX = 40
@@ -120,7 +114,7 @@ type Settings = {
 }
 /**
  * What the module keeps between calls in this load: what is pinned and written (and when the file was
- * last seen), Alfred's last send, tools run this turn, and the cold send the person was already told about.
+ * last seen), Alfred's last send, and the cold send the person was already told about.
  */
 type Mem = {
   pinned: string | undefined
@@ -128,7 +122,6 @@ type Mem = {
   lineDir?: string
   alfredAt: number
   token: string | null
-  tools: number
   compactPending: boolean
   /** The session and last request a held cold send followed: its resend goes through. */
   acked: string | null
@@ -164,7 +157,10 @@ async function snapshot($: EngineInterface, cfg: Settings, measurement?: Session
   const ls = await read($, limits)
   const eng = await read($, engine)
   const usage = measurement ?? await $.session.usage().catch(() => null)
-  const live = usage?.context ?? { window: 0 }
+  const info = await read($, ctxinfo)
+  // One window and one threshold for everything drawn: the one auto-compact counts against.
+  const eff = effectiveContext(usage?.context ?? { window: 0 }, info)
+  const live = eff.context
   const cache = cfg.ttl === 'auto' ? usage?.promptCache : undefined
   const ttl = resolveTtl(cfg.ttl, ls, cache?.ttl ?? eng.ttl)
   const now = await $.clock.now()
@@ -180,7 +176,6 @@ async function snapshot($: EngineInterface, cfg: Settings, measurement?: Session
   const st = await read($, stats)
   const me = await followRename($, await read($, who))
   const wasCompacted = await read($, compacted)
-  const info = await read($, ctxinfo)
   // After a compaction, or a session that has replied but lost when, the cache holds nothing of this context:
   // it is cold, only how long it has been idle is unknown. Right after a compaction the engine has no live
   // count until the next reply, so the /context estimate stands in.
@@ -190,17 +185,20 @@ async function snapshot($: EngineInterface, cfg: Settings, measurement?: Session
     // A live cache can be available even when Vitals joined after the last reply.
     const lastAt = cache?.expiresAt != null ? cache.expiresAt - TTL_MS[ttl] : since ?? now
     const model = me.model ?? st.last?.model ?? (await $.session.model().catch(() => null))
-    view = viewOf({ lastAt: Math.max(1, lastAt), ctx: tokens, window: live.window || info?.window || 0, model, effort: me.effort }, now, ttl, cache)
+    view = viewOf({ lastAt: Math.max(1, lastAt), ctx: tokens, window: live.window, model, effort: me.effort }, now, ttl, cache)
     if (!since && !cache?.expiresAt && view.state === 'cold') view.why = 'unknown'
   }
   if (view.state === 'none' && (wasCompacted || st.requests > 0) && tokens) {
     const model = me.model ?? st.last?.model ?? (await $.session.model().catch(() => null))
-    const cold = viewOf({ lastAt: 1, ctx: tokens, window: live.window || info?.window || 0, model, effort: me.effort }, now, ttl)
+    const cold = viewOf({ lastAt: 1, ctx: tokens, window: live.window, model, effort: me.effort }, now, ttl)
     view = { ...cold, state: 'cold', idleMs: 0, leftMs: 0, why: wasCompacted ? 'compacted' : 'unknown' }
   }
-  const facts4 = { context: live, autoOn: info?.autoOn ?? null, threshold: info?.threshold ?? null }
+  // The window kept with the last request may predate a change of the auto-compact window: the live one wins.
+  if (view.state !== 'none' && live.window && view.window !== live.window) view = { ...view, window: live.window }
+  const facts4 = { context: live, autoOn: eff.autoOn, threshold: eff.threshold }
   return {
-    ls, ttl, now, w, view, switched, live, info, cache, facts: f, since,
+    ls, ttl, now, w, view, switched, live, info, cache, facts: f, since, stale: eff.stale,
+    autoTokens: eff.autoOn === false ? null : eff.threshold,
     advice: cfg.compact.on ? adviceOf(view, facts4, cfg.compact.coldAt) : null,
     share: sharePct(view, facts4),
     autoAt: autoPct(facts4),
@@ -243,7 +241,7 @@ const lineData = (s: Snapshot, cfg: Settings): LineData => {
     hit: s.st.requests > 0 && inputs > 0 ? pctDown(s.st.read, inputs) : null,
     context: s.live,
     advice: s.advice,
-    autoAt: s.info && s.info.autoOn !== false ? s.info.threshold : null,
+    autoAt: s.autoTokens,
     limits: s.ls,
     now: s.now,
     total: s.total,
@@ -436,12 +434,16 @@ async function openPane($: EngineInterface, to?: PaneTab) {
   return $.ui.open({ id: PANE, title: TITLE })
 }
 
-/** Reads the context as /context counts it (estimated locally, no request), at most once a minute unless forced. */
+/** Reads the context as /context counts it (estimated locally, no request), at most every 30 seconds unless forced; at once when the live window moved. */
 async function refreshContext($: EngineInterface, force = false): Promise<void> {
   try {
     const now = await $.clock.now()
     const had = await read($, ctxinfo)
-    if (!force && had && now - had.at < CTX_EVERY_MS) return
+    if (!force && had && now - had.at < CTX_EVERY_MS) {
+      // The window setting changed (/autocompact, the desktop app's Auto-compact selector): read again now.
+      const live = (await $.session.usage()).context.window
+      if (!live || live === had.live) return
+    }
     const u = await $.session.usage({ breakdown: 'summary' })
     const b = u.context.breakdown
     if (!b) return
@@ -459,7 +461,8 @@ async function refreshContext($: EngineInterface, force = false): Promise<void> 
       total: b.totalTokens,
       autoOn: b.isAutoCompactEnabled,
       threshold: b.isAutoCompactEnabled ? (b.autoCompactThreshold ?? null) : null,
-      window: b.maxTokens || u.context.window,
+      window: b.rawMaxTokens || b.maxTokens || u.context.window,
+      live: u.context.window,
       categories: rows.used,
       deferred: rows.deferred,
       buffer: rows.buffer,
@@ -472,11 +475,6 @@ async function refreshContext($: EngineInterface, force = false): Promise<void> 
   } catch {
     // no breakdown: the hint falls back to the context share alone
   }
-}
-
-/** Adds one moment to the timeline, the newest kept. */
-async function remember($: EngineInterface, entry: TimelineEntry): Promise<void> {
-  await update($, timeline, list => [...list, entry].slice(-TIMELINE_MAX))
 }
 
 
@@ -968,7 +966,7 @@ export const register: Register = (on, options) => {
     },
   }
   const run: PingRun = { busy: false }
-  const mem: Mem = { pinned: undefined, alfredAt: 0, token: null, tools: 0, compactPending: false, acked: null }
+  const mem: Mem = { pinned: undefined, alfredAt: 0, token: null, compactPending: false, acked: null }
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
@@ -1008,12 +1006,13 @@ export const register: Register = (on, options) => {
     }
     await $.command.register({
       name: 'vitals',
-      description: 'Vitals: prompt cache, context and compaction, usage limits, account, timeline; Keep Warm, the cold send guard and which fields show',
+      description: 'Vitals: prompt cache, context and compaction, usage limits, account; Keep Warm, the cold send guard and which fields show',
       argumentHint: ARGS,
     })
     $.clock.every(TICK_MS, () => {
       $.ui.invalidate('ui.render')
       void keepWarmTick($, cfg, run)
+      void refreshContext($)
       void refreshLine($, cfg, mem)
     })
     await refreshLine($, cfg, mem)
@@ -1031,9 +1030,11 @@ export const register: Register = (on, options) => {
       const total = e.cost.usd
       await update($, sessionUsd, () => total)
     }
-    if (e.changed.includes('context') && e.context.window) {
+    if (e.context.window) {
       const window = e.context.window
-      await update($, facts, f => (f ? { ...f, window } : f))
+      await update($, facts, f => (f && f.window !== window ? { ...f, window } : f))
+      const had = await read($, ctxinfo)
+      if (had && had.live !== window) void refreshContext($, true)
     }
     void sendAlfred($, cfg, mem, e.changed.includes('rateLimits'))
     if (e.changed.includes('promptCache')) $.ui.invalidate('ui.render')
@@ -1041,12 +1042,19 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // A /config change of auto-compact or its window (the menu, another plugin) shows at once, not at the next reading.
+  on('config.set', async ($, e, next) => {
+    const r = await next(e)
+    if (/compact|context|model/i.test(e.key)) {
+      await refreshContext($, true)
+      $.ui.invalidate('ui.render')
+    }
+    return r
+  }).catch(($, e, next) => next(e)) // reading the context never holds up a setting
+
   // The permission mode rides on every classic hook input: the latest one wins.
   on('classic.UserPromptSubmit', async ($, e, next) => {
     await seeMode($, cfg, mem, e.permission_mode)
-    mem.tools = 0
-    const entry = promptEntry(e.prompt, e.source, await $.clock.now())
-    if (entry) await remember($, entry)
     return next(e)
   }).catch(($, e, next) => next(e)) // reading the mode never holds up a prompt
   on('classic.Stop', async ($, e, next) => {
@@ -1068,7 +1076,6 @@ export const register: Register = (on, options) => {
     if (e.source === 'clear') {
       await update($, facts, () => null)
       await update($, compacted, () => false)
-      await update($, timeline, () => [])
       await update($, stats, () => EMPTY_STATS)
       await update($, resumed, () => null)
       await update($, engine, g => ({ ...g, switchedTo: null }))
@@ -1142,8 +1149,7 @@ export const register: Register = (on, options) => {
       last: { at: startedAt, ...req, model, usd: cost },
     }))
     // The next request re-sends this prompt and this answer, on this model.
-    const known = (await read($, facts))?.window
-    const window = known || usage?.context.window || 0
+    const window = usage?.context.window || (await read($, facts))?.window || 0
     const kept: CacheFacts = { lastAt: startedAt, ctx: prompt + u.output_tokens, window, model, effort: e.effort ?? null }
     await update($, facts, () => kept)
     await update($, compacted, () => false)
@@ -1153,23 +1159,15 @@ export const register: Register = (on, options) => {
     return r
   })
 
-  // Tools the main thread ran this turn, for the timeline.
-  on('tool.call', async ($, e, next) => {
-    if (!(e as { agentId?: string }).agentId) mem.tools += 1
-    return next(e)
-  }).catch(($, e, next) => next(e)) // counting never holds up a tool
-
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
     if (e.agentId) return r
-    const said = firstLine(typeof e.answer === 'string' && e.answer ? e.answer : typeof r?.text === 'string' ? r.text : '')
-    await remember($, { at: await $.clock.now(), who: 'claude', text: e.isAborted ? 'Stopped' : said || null, ms: e.durationMs, tools: mem.tools })
     if (mem.compactPending) $.ui.toast(await compactNow($, mem))
     void refreshContext($)
     const u = await $.session.usage()
     if (u.context.window) {
       const window = u.context.window
-      await update($, facts, f => (f && !f.window ? { ...f, window } : f))
+      await update($, facts, f => (f && f.window !== window ? { ...f, window } : f))
     }
     const s = await snapshot($, cfg)
     if ([...bandFields(s, cfg), ...lineFields(s, cfg)].includes('branch')) {
@@ -1328,7 +1326,7 @@ export const register: Register = (on, options) => {
       </Row>
     )
 
-    const byTab: Record<PaneTab, RenderChildren[]> = { now: [], context: [], cost: [], timeline: [], settings: [] }
+    const byTab: Record<PaneTab, RenderChildren[]> = { now: [], context: [], cost: [], settings: [] }
     const put = (t: PaneTab, card: RenderChildren) => byTab[t].push(card)
     const effort = effortLabel(view.effort)
     const where = statusWhere(snap, cfg)
@@ -1658,7 +1656,7 @@ export const register: Register = (on, options) => {
     const share = snap.share
     const autoAt = snap.autoAt
     const ctxTokens = view.state !== 'none' ? view.ctx : (snap.live.tokens ?? 0)
-    const ctxWindow = (view.state !== 'none' && view.window) || snap.live.window || info?.window || 0
+    const ctxWindow = snap.live.window
     put('context',
       <Card
         k="ctx"
@@ -1699,7 +1697,7 @@ export const register: Register = (on, options) => {
       </Card>,
     )
     if (info && info.categories.length > 0) {
-      const whole = ctxWindow || info.window || 0
+      const whole = ctxWindow
       const usedSum = info.categories.reduce((n, c) => n + c.tokens, 0)
       put('context',
         <Card k="ctx-parts" title="What Fills It" note={<Text dimColor>{`${tok(usedSum)} in the window, estimated as /context`}</Text>}>
@@ -1754,45 +1752,6 @@ export const register: Register = (on, options) => {
       </Card>,
     )
 
-    // Timeline: when each message went and how long each reply took.
-    const tl = await read($, timeline)
-    put('timeline',
-      <Card k="timeline" title="Timeline" note={<Text dimColor>{(n => `${n} ${n === 1 ? 'message' : 'messages'} from you`)(tl.filter(x => x.who === 'you').length)}</Text>} first>
-        {tl.length === 0 ? (
-          <Text dimColor>Nothing yet. Each message you send and each reply shows here with its time.</Text>
-        ) : (
-          // The newest first. A gap that let the cache go cold stands under the message that paid for it.
-          tl.map((x, i) => ({ x, gap: i > 0 && x.who !== 'claude' ? x.at - tl[i - 1]!.at : 0 })).slice(-TIMELINE_SHOWN).reverse().flatMap(({ x, gap }) => {
-            const rows: RenderChildren[] = []
-            const clock = stampOf(x.at, now, me.tzMin)
-            rows.push(
-              <Row k={`tl-${x.at}-${x.who}`} label={clock} width={clock.length > 5 ? 10 : 6}>
-                {x.who === 'claude' ? (
-                  <Box flexDirection="column">
-                    <Text wrap="wrap">
-                      <Text bold>Claude</Text>
-                      <Text dimColor>{`${x.ms != null ? `${dot}took ${dur(x.ms)}` : ''}${x.tools ? `${dot}${x.tools} ${x.tools === 1 ? 'tool' : 'tools'}` : ''}`}</Text>
-                    </Text>
-                    {x.text ? <Text dimColor wrap="wrap">{plain(x.text)}</Text> : null}
-                  </Box>
-                ) : (
-                  <Box flexDirection="column">
-                    <Text wrap="wrap">
-                      <Text bold color={x.who === 'you' ? undefined : 'suggestion'}>{WHO_NAME[x.who] ?? 'You'}</Text>
-                      {x.from ? <Text dimColor>{`${dot}${x.from}`}</Text> : null}
-                    </Text>
-                    {x.text ? <Text dimColor={x.who !== 'you'} wrap="wrap">{plain(x.text)}</Text> : null}
-                  </Box>
-                )}
-              </Row>,
-            )
-            if (gap > TTL_MS[ttl]) rows.push(<Text key={`gap-${x.at}`} color="error" size="footnote" wrap="wrap">{`${dur(gap)} idle before it, the cache had gone cold`}</Text>)
-            return rows
-          })
-        )}
-      </Card>,
-    )
-
     const current = await read($, tab)
     const tabs = (
       <Box key="tabs" flexDirection="row" columnGap={1} marginBottom={1} flexWrap="wrap">
@@ -1801,7 +1760,7 @@ export const register: Register = (on, options) => {
         ))}
       </Box>
     )
-    return <Box flexDirection="column">{tabs}{byTab[current]}</Box>
+    return <Box flexDirection="column">{tabs}{byTab[current] ?? byTab.now}</Box>
   })
 }
 

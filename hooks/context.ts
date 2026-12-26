@@ -16,6 +16,30 @@ export type CompactFacts = {
   threshold: number | null
 }
 
+/** What a /context reading says about the window, as far as the effective window needs it. */
+export type WindowReading = { window: number; live: number; autoOn: boolean | null; threshold: number | null }
+
+/**
+ * The context as Claude Code counts it for auto-compact, one figure for the
+ * band, the pane, the status line and the hint. The /context reading's window
+ * wins (it follows /autocompact and the Auto-compact window setting, smaller
+ * than the model's own on a 1M model), while the live window it was read with
+ * still stands; once the live window moves, the reading is stale: the live
+ * window counts and the threshold is not known until the next reading.
+ */
+export const effectiveContext = (
+  live: { tokens?: number; window: number; percent?: number },
+  info: WindowReading | null,
+): CompactFacts & { stale: boolean } => {
+  const fresh = info != null && info.window > 0 && (!live.window || !info.live || info.live === live.window)
+  const window = fresh ? info.window : live.window || info?.window || 0
+  const context: CompactFacts['context'] = { window }
+  if (live.tokens != null) context.tokens = live.tokens
+  if (live.tokens && window) context.percent = pct(live.tokens, window)
+  else if (window === live.window && live.percent != null) context.percent = live.percent
+  return { context, autoOn: info?.autoOn ?? null, threshold: fresh ? info.threshold : null, stale: info != null && !fresh }
+}
+
 /** The context's share of the window: the cache's own figure first, else the engine's. */
 export const sharePct = (view: CacheView, f: CompactFacts): number | null => {
   if (view.state !== 'none' && view.ctx > 0 && view.window > 0) return pct(view.ctx, view.window)

@@ -24,7 +24,7 @@ export const FIELD_INFO: Record<Field, string> = {
   cache: 'Prompt cache warm or cold, with time left or idle time',
   next: 'What the next message costs (a cache read, or a re-cache when cold)',
   ifcold: 'What the next message would cost once the cache is cold',
-  context: 'Context tokens and share of the window',
+  context: 'Context tokens out of the window (197k/400k), yellow near auto-compact',
   compact: 'A hint to compact: the context is large while the cache is cold, or auto-compact is near',
   hit: 'Cache hit rate of the session',
   '5h': '5-hour usage limit with its reset',
@@ -33,8 +33,8 @@ export const FIELD_INFO: Record<Field, string> = {
   session: 'What the session has cost (API list prices)',
 }
 
-/** One row above the prompt: what Claude does not show on its own, nothing it does. */
-export const BAND_DEFAULT: readonly Field[] = ['cache', 'next', 'account', '5h', '7d', 'spend', 'context', 'compact']
+/** One row above the prompt, as short as it reads: the cache, the usage limits with their reset, the context against auto-compact. */
+export const BAND_DEFAULT: readonly Field[] = ['cache', '5h', '7d', 'spend', 'context', 'account']
 /** The terminal status line: Claude's terminal footer has no model or effort, so the line carries them. */
 export const LINE_DEFAULT: readonly Field[] = ['account', 'model', 'effort', 'cache', 'next', '5h', '7d', 'context', 'compact', 'branch']
 
@@ -170,6 +170,8 @@ export type LineData = {
   hit: number | null
   /** The live window as the engine has it, for the context before this session's first reply. */
   context: { tokens?: number; window: number; percent?: number }
+  /** Where auto-compact runs, in tokens; null when it is off or not known. */
+  autoAt: number | null
   /** Why compacting now is a good idea, in a few words; null when it is not. */
   advice: string | null
   limits: readonly Limit[]
@@ -251,9 +253,16 @@ export const piecesOf = (f: Field, d: LineData, compact: boolean): Piece[] | nul
       const tokens = v.state !== 'none' ? v.ctx : d.context.tokens
       const window = v.state !== 'none' && v.window ? v.window : d.context.window
       if (!tokens) return null
-      const share = window ? pct(tokens, window) : d.context.percent
-      if (compact) return [{ t: 'ctx', dim: true }, { t: share != null ? `${share}%` : tok(tokens) }]
-      return [{ t: 'Context', dim: true }, { t: tok(tokens) }, ...(share != null ? [{ t: `${share}%`, dim: true }] : [])]
+      // Out of the window as Claude Code counts it (it follows the auto-compact window setting),
+      // in warning colours as the auto-compact point nears.
+      const of = window
+      if (!of) {
+        const share = d.context.percent
+        return [{ t: compact ? 'ctx' : 'Context', dim: true }, { t: share != null ? `${share}%` : tok(tokens) }]
+      }
+      const near = d.autoAt ? tokens / d.autoAt : tokens / of
+      const color = near >= 1 ? 'error' : near >= 0.9 ? 'warning' : undefined
+      return [{ t: compact ? 'ctx' : 'Context', dim: true }, { t: `${tok(tokens)}/${tok(of)}`, color }]
     }
     case 'compact':
       if (!d.advice) return null
@@ -300,6 +309,6 @@ export const lineOf = (fields: readonly Field[], d: LineData): string => {
 
 /** How long a field may stay in the band as it narrows: the lower, the longer. */
 export const PRIO: Record<Field, number> = {
-  cache: 0, account: 1, context: 1, '5h': 3, '7d': 3, spend: 3, next: 2, compact: 2, model: 4, ifcold: 4, hit: 5, effort: 5,
+  cache: 0, account: 4, context: 1, '5h': 3, '7d': 3, spend: 3, next: 2, compact: 2, model: 4, ifcold: 4, hit: 5, effort: 5,
   session: 6, mode: 6, branch: 7, dir: 8, style: 8, email: 9,
 }

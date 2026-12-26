@@ -74,8 +74,8 @@
     "bandFields": {
       "type": "string",
       "title": "Band fields",
-      "description": "Fields of the one row above the prompt, in order, comma separated. Empty: cache, next, account, 5h, 7d, spend, context, compact. All: account, email, model, effort, mode, style, dir, branch, cache, next, ifcold, context, compact, hit, 5h, 7d, spend, session. /vitals band ... changes it per account.",
-      "default": "cache, next, account, 5h, 7d, spend, context, compact"
+      "description": "Fields of the one row above the prompt, in order, comma separated. Empty: cache, 5h, 7d, spend, context, account. All: account, email, model, effort, mode, style, dir, branch, cache, next, ifcold, context, compact, hit, 5h, 7d, spend, session. /vitals band ... changes it per account.",
+      "default": "cache, 5h, 7d, spend, context, account"
     },
     "lineFields": {
       "type": "string",

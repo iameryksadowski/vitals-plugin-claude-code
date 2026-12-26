@@ -243,6 +243,7 @@ const lineData = (s: Snapshot, cfg: Settings): LineData => {
     hit: s.st.requests > 0 && inputs > 0 ? pctDown(s.st.read, inputs) : null,
     context: s.live,
     advice: s.advice,
+    autoAt: s.info && s.info.autoOn !== false ? s.info.threshold : null,
     limits: s.ls,
     now: s.now,
     total: s.total,
@@ -1227,8 +1228,8 @@ export const register: Register = (on, options) => {
       if (!pieces) continue
       const isLimit = f === '5h' || f === '7d' || f === 'spend'
       // The plan's main limit stays in the band as long as the cache state does.
-      // Shorter: the context as its share alone, a limit without its reset time.
-      const short = f === 'context' && pieces.length === 3 ? [pieces[0]!, pieces[2]!] : isLimit && pieces.length > 2 ? pieces.slice(0, 2) : undefined
+      // Shorter: a limit without its reset time.
+      const short = isLimit && pieces.length > 2 ? pieces.slice(0, 2) : undefined
       segs.push({ key: f, prio: isLimit && !hasMain ? 1 : PRIO[f], pieces, short })
       if (isLimit) hasMain = true
     }

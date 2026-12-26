@@ -191,7 +191,7 @@ All in `/plugin configure vitals@vitals`, stored as `pluginConfigs` in your user
 | `guard` | `off`, `confirm`, `warn` | `off` |
 | `keepWarm` | `off`, `on` | `off` |
 | `keepWarmFor` | `1h`, `2h`, `4h`, `8h` | `2h` after your last message |
-| `bandFields` | fields, in order | `cache, next, account, 5h, 7d, spend, context, compact` |
+| `bandFields` | fields, in order | `cache, 5h, 7d, spend, context, account` |
 | `lineFields` | fields, in order | `account, model, effort, cache, next, 5h, 7d, context, compact, branch` |
 | `statusLine` | `auto`, `on`, `off` | `auto`: the terminal script only |
 | `resetStyle` | `auto`, `countdown`, `clock`, `both` | `auto`: a countdown, `6d 15h` or `14h 20m` |

@@ -25,11 +25,13 @@ const pane = (bodyColumns = 60) =>
     props: { title: 'Prompt Cache', isFocused: false, bodyColumns, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} },
   }) as const
 
-/** The fuller band of earlier releases: the next price and the compact hint beside the defaults. */
-const FULL_BAND = { options: { bandFields: 'cache, next, account, 5h, 7d, spend, context, compact' } }
+/** A fuller band: the next price and the compact hint beside the defaults (not the old default itself, which now reads as the new one). */
+const FULL_BAND = { options: { bandFields: 'cache, next, account, 5h, 7d, context, compact' } }
 
 const FIVE_HOUR: LimitIn = { kind: 'five_hour', percentUsed: 42, resetsAt: '2026-10-31T03:10:00Z' }
 const WEEKLY: LimitIn = { kind: 'seven_day', percentUsed: 88, resetsAt: '2026-11-02T04:00:00Z' }
+/** Limits well under 80%: Keep Warm pings. */
+const CALM: LimitIn[] = [FIVE_HOUR]
 
 /** One 301k-token Opus 5.5 request: 290k read, 8k written, 2k new, 1k out. */
 const OPUS: Usage = { model: 'claude-opus-5-5', input_tokens: 2_000, output_tokens: 1_000, cache_read_input_tokens: 290_000, cache_creation_input_tokens: 8_000 }
@@ -248,6 +250,14 @@ test('a warm cache reads exactly as expected, in reading order: the cache, the l
   const { line } = await bandLine($)
   expectTidy(line)
   expect(line).toBe(['● Cache Warm 1h 00m left', '5-Hour 42% 3h 10m', 'Weekly 88% 2d 4h', 'Context 301k/1M', 'A'].join(SEP))
+})
+
+test('the old default band, in the settings or kept for the account, reads as the new default', { options: { bandFields: 'Cache,  next, ACCOUNT, 5h, 7d, spend, context, compact' } }, async ($, on) => {
+  engine(on, { store: { layout: { band: ['cache', 'next', 'account', '5h', '7d', 'spend', 'context', 'compact'] } } })
+  mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  expect((await bandLine($)).line).toBe(['● Cache Warm 1h 00m left', '5-Hour 42% 3h 10m', 'Weekly 88% 2d 4h', 'Context 301k/1M', 'A'].join(SEP))
 })
 
 test('the band shows the other fields on request, in the order asked', { options: { bandFields: 'cache, next, ifcold, context, hit, 5h, 7d, spend, session' } }, async ($, on) => {
@@ -864,7 +874,7 @@ test('this session wins over the repo, and the repo over the settings', { option
 })
 
 test('Keep Warm kept on for the repo pings in a new session there', async ($, on) => {
-  const { seen } = engine(on, { store: { 'repo:/work/app': { warm: true } } })
+  const { seen } = engine(on, { limits: CALM, store: { 'repo:/work/app': { warm: true } } })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -980,7 +990,7 @@ test('Keep Warm switches from the pane and with /cache warm', async ($, on) => {
 })
 
 test('Keep Warm pings five minutes before the end, keeps it warm, and stops after its window', { options: { keepWarm: 'on', keepWarmFor: '2h' } }, async ($, on) => {
-  const { seen } = engine(on)
+  const { seen } = engine(on, { limits: CALM })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1005,8 +1015,20 @@ test('Keep Warm pings five minutes before the end, keeps it warm, and stops afte
   await ui.unmount()
 })
 
+test('Keep Warm sends no ping while a usage limit is at 80% or more, and the pane says why', { options: { keepWarm: 'on' } }, async ($, on) => {
+  const { seen } = engine(on, { limits: [FIVE_HOUR, WEEKLY] })
+  const clock = mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  await clock.advance(56 * MIN)
+  expect(seen.forks).toBe(0)
+  const ui = await paneAt($, 'settings')
+  expect(await ui.find({ type: 'Text', text: /^None while a usage limit is at 80% or more/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('a ping that finds the cache gone switches Keep Warm off and says so', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen } = engine(on, { fork: FORK_MISS })
+  const { seen } = engine(on, { limits: CALM, fork: FORK_MISS })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1022,7 +1044,7 @@ test('a ping that finds the cache gone switches Keep Warm off and says so', { op
 })
 
 test('a failed fork backs off and stops after three attempts per expiry', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen, state } = engine(on, { fork: { isAnswered: false, reason: 'nothing-to-fork' } })
+  const { seen, state } = engine(on, { limits: CALM, fork: { isAnswered: false, reason: 'nothing-to-fork' } })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1044,7 +1066,7 @@ test('a failed fork backs off and stops after three attempts per expiry', { opti
 
 test('Keep Warm cancels a due ping if the cache is renewed before the fork', { options: { keepWarm: 'on' } }, async ($, on) => {
   let due = false
-  const { seen } = engine(on, {
+  const { seen } = engine(on, { limits: CALM,
     readCache: () => {
       const expiresAt = NOW + (due ? MIN : 5 * MIN)
       due = false
@@ -1061,7 +1083,7 @@ test('Keep Warm cancels a due ping if the cache is renewed before the fork', { o
 })
 
 test('Keep Warm follows each live expiry once and reports unknown ping cost', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen, state } = engine(on, { usage: { ...OPUS, model: 'unknown' } })
+  const { seen, state } = engine(on, { limits: CALM, usage: { ...OPUS, model: 'unknown' } })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1077,7 +1099,7 @@ test('Keep Warm follows each live expiry once and reports unknown ping cost', { 
 })
 
 test('a main request that starts while a ping is out is measured, and the ping ending later leaves its figures', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen, state, store } = engine(on)
+  const { seen, state, store } = engine(on, { limits: CALM })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1100,7 +1122,7 @@ test('a main request that starts while a ping is out is measured, and the ping e
 })
 
 test('with no known last message the pane waits for one, as the timer does; after it both count the same', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen, state } = engine(on)
+  const { seen, state } = engine(on, { limits: CALM })
   const clock = mock.clock(on, { now: NOW })
   // Vitals joined a session whose cache the engine reports warm for one more minute.
   state.promptCache = { ttl: '5m', isWarm: true, expiresAt: NOW + MIN, recacheTokens: 301_000 }
@@ -1120,7 +1142,7 @@ test('with no known last message the pane waits for one, as the timer does; afte
 })
 
 test('Keep Warm never pings a cache the model switch already lost', { options: { keepWarm: 'on' } }, async ($, on) => {
-  const { seen } = engine(on)
+  const { seen } = engine(on, { limits: CALM })
   const clock = mock.clock(on, { now: NOW })
   await start($)
   await step($)
@@ -1155,7 +1177,7 @@ test('a session that comes back after the TTL reads cold with its idle time', FU
   engine(on, { store: { sessions: { 'sess-1': { lastAt: NOW - 2 * HOUR, ctx: 301_000, window: 1_000_000, model: 'claude-opus-5-5', effort: 'xhigh' } } } })
   mock.clock(on, { now: NOW })
   await start($)
-  expect((await bandLine($)).line).toContain('● Cache Cold Idle 2h 00m  │  Next $2.41 Re-cache')
+  expect((await bandLine($)).line).toContain('● Cache Cold Idle 2h 00m · Next $2.41 Re-cache')
 })
 
 test('a session with nothing kept for its id waits for the first reply', async ($, on) => {
@@ -1181,6 +1203,37 @@ test('a compaction of the main conversation makes the band read Cold, Compacted;
   await settle($)
   const { line } = await bandLine($)
   expect(line.startsWith(['● Cache Cold After compaction', 'Next $2.40 Re-cache'].join(SEP))).toBe(true)
+})
+
+test('a compaction reads as such for one TTL, then as idle since; a late notice after the first reply changes nothing', async ($, on) => {
+  engine(on)
+  const clock = mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  const messages = (SUMMARY as { messages: unknown[] }).messages
+  await $.session.compact({ trigger: 'manual', messages } as never)
+  expect((await bandLine($)).line).toContain('● Cache Cold After compaction')
+  await clock.advance(HOUR + 5 * MIN)
+  const later = (await bandLine($)).line
+  expect(later).toContain('● Cache Cold Idle 1h 05m')
+  expect(later).not.toContain('After compaction')
+  // The reply to the summary, then the engine's SessionStart(compact) for that same compaction.
+  await step($)
+  await $.classic.SessionStart({ source: 'compact' } as never)
+  expect((await bandLine($)).line).toContain('● Cache Warm 1h 00m left')
+})
+
+test('a compaction removes the session from the kept figures, so a restart does not bring the old context back', async ($, on) => {
+  const { store } = engine(on)
+  mock.clock(on, { now: NOW })
+  await start($)
+  await step($)
+  await settle($)
+  expect((store.get('sessions') as Record<string, unknown> | undefined)?.['sess-1']).toBeDefined()
+  const messages = (SUMMARY as { messages: unknown[] }).messages
+  await $.session.compact({ trigger: 'auto', messages } as never)
+  await settle($)
+  expect((store.get('sessions') as Record<string, unknown> | undefined)?.['sess-1']).toBeUndefined()
 })
 
 // `/cache compact` cannot compact inside its own command.run hook (the host refuses it under

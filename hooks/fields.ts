@@ -81,6 +81,19 @@ export const fieldsOr = (text: unknown, fallback: readonly Field[]): Field[] => 
   return fields.length > 0 ? fields : [...fallback]
 }
 
+/** The band's default before 0.8: a setting or a stored layout still equal to it is read as today's default. */
+export const OLD_BAND_DEFAULT: readonly Field[] = ['cache', 'next', 'account', '5h', '7d', 'spend', 'context', 'compact']
+
+/** Whether a list of fields is exactly the old default band, in its order. */
+export const isOldBand = (fields: readonly Field[]): boolean =>
+  fields.length === OLD_BAND_DEFAULT.length && fields.every((f, i) => f === OLD_BAND_DEFAULT[i])
+
+/** The band's fields from the setting: the old default, never chosen by hand, reads as the new one. */
+export const bandOr = (text: unknown): Field[] => {
+  const fields = fieldsOr(String(text ?? '').toLowerCase(), BAND_DEFAULT)
+  return isOldBand(fields) ? [...BAND_DEFAULT] : fields
+}
+
 /** `my-team` as `My Team`: a folder's own words, each capitalised. */
 const titleWords = (text: string): string =>
   text.split(/[-_.\s]+/).filter(Boolean).map(w => w[0]!.toUpperCase() + w.slice(1)).join(' ')
@@ -172,6 +185,8 @@ export type LineData = {
   context: { tokens?: number; window: number; percent?: number }
   /** Where auto-compact runs, in tokens; null when it is off or not known. */
   autoAt: number | null
+  /** Whether the window Claude Code counts the context against is read yet; until then the context shows nothing. */
+  windowKnown?: boolean
   /** Why compacting now is a good idea, in a few words; null when it is not. */
   advice: string | null
   limits: readonly Limit[]
@@ -252,7 +267,8 @@ export const piecesOf = (f: Field, d: LineData, compact: boolean): Piece[] | nul
     case 'context': {
       const tokens = v.state !== 'none' ? v.ctx : d.context.tokens
       const window = v.state !== 'none' && v.window ? v.window : d.context.window
-      if (!tokens) return null
+      // Not before the window is read: a 1M model window first, then 400K a moment later, would flicker.
+      if (!tokens || d.windowKnown === false) return null
       // Out of the window as Claude Code counts it (it follows the auto-compact window setting),
       // in warning colours as the auto-compact point nears.
       const of = window

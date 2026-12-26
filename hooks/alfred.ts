@@ -46,3 +46,13 @@ export const alfredBody = (a: AlfredInput) => {
 /** `~/x` and `$HOME/x` under the person's home. */
 export const homePath = (p: string, home: string | undefined): string =>
   p.replace(/^(~|\$HOME|\$\{HOME\})(?=\/|$)/, (home ?? '').replace(/\/+$/, ''))
+
+/** The host of a URL as written, brackets and port left out; '' when it is no URL. */
+export const hostOf = (url: string): string => {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?(\[[^\]]*\]|[^:/?#]*)/i.exec(url.trim())
+  return m ? m[1]!.replace(/^\[|\]$/g, '').toLowerCase() : ''
+}
+
+/** Whether a URL points at this machine: 127.0.0.1, ::1 or localhost, over http or https. */
+export const isLoopback = (url: string): boolean =>
+  /^https?:\/\//i.test(url.trim()) && ['127.0.0.1', '::1', 'localhost'].includes(hostOf(url))

@@ -62,6 +62,8 @@ const world = (on: On, a: Account = {}) => {
   on('fs.stat', (_, e) => {
     const path = (e as { path: string }).path
     if (a.transcriptAt && path.endsWith('/sess-1.jsonl')) return { value: { kind: 'file', size: 2048, mtimeMs: a.transcriptAt, isLink: false } }
+    // The line files' folder: this user's own, no link.
+    if (path.endsWith('/vitals')) return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false } }
     return { deny: `ENOENT ${path}` }
   })
   on('fs.write', (_, e) => {
@@ -416,7 +418,7 @@ test('the band takes its fields from /cache band too', async ($, on) => {
   const ui = await $.ui.mount({ plugin: 'vitals', component: 'AbovePrompt', surface: 'desktop', props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 4, bodyColumns: 200, scroll: { offset: 0, bodyRows: 4 }, view: {} } } as never)
   const line = (await ui.findAll({ type: 'Text' })).map(t => t.text).join('')
   await ui.unmount()
-  expect(line.startsWith('A  │  Opus 5.5  │  ● Cache Warm 1h 00m left  │  Weekly 55% 1d 14h')).toBe(true)
+  expect(line.startsWith('A · Opus 5.5 · ● Cache Warm 1h 00m left · Weekly 55% 1d 14h')).toBe(true)
 })
 
 test('/cache fields lists every field and where each list stands', async ($, on) => {
@@ -471,6 +473,16 @@ test('with Alfred on the usage goes to the local engine once a minute, with its 
   await $.session.measure({ changed: ['context'], startedAt: 0, context: { window: 1_000_000 }, rateLimits: LIMITS_B } as never)
   await settle($)
   expect(seen.posts.length).toBe(2)
+})
+
+test('an Alfred URL that is not this machine gets nothing, neither the usage nor the token', options({ alfred: 'on', alfredUrl: 'http://alfred.example.com:8765' }), async ($, on) => {
+  const seen = world(on, { limits: LIMITS_B })
+  mock.clock(on, { now: NOW })
+  await start($)
+  await settle($)
+  await $.session.measure({ changed: ['rateLimits'], startedAt: 0, context: { window: 1_000_000 }, rateLimits: LIMITS_B } as never)
+  await settle($)
+  expect(seen.posts.length).toBe(0)
 })
 
 test('an Alfred that is down never holds the session, and the pane says so', options({ alfred: 'on' }), async ($, on) => {

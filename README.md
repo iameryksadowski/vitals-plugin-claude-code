@@ -41,7 +41,7 @@ Vitals was called Cache Meter until 0.6.0. Run `claude plugin uninstall cache-me
 By default the band reads, left to right: `cache, 5h, 7d, spend, context, account`.
 
 ```
-● Cache Warm 42m left  │  5-Hour 34% 1h 40m  │  Weekly 55% 1d 14h  │  Context 197k/400k  │  B
+● Cache Warm 42m left · 5-Hour 34% 1h 40m · Weekly 55% 1d 14h · Context 197k/400k · B
 ```
 
 | Part | Shows |
@@ -53,7 +53,7 @@ By default the band reads, left to right: `cache, 5h, 7d, spend, context, accoun
 
 `next` (what the next message costs) and `compact` (a hint, with the reason, only when compacting is worth it, see [Compaction](#compaction)) are one `/vitals band show next compact` away; see [Fields](#fields).
 
-As the window narrows, parts drop out strictly by priority: the cache state stays longest, then the context and the main limit, then the next price and the compact hint, then the other limits and the account; a limit first loses its reset time.
+As the window narrows, parts drop out strictly by priority: the cache state stays longest, then the context and the main limit, then the next price and the compact hint, then the other limits and the account. A less important part drops before a more important one is said shorter; a limit loses its reset time only to stay in the band.
 
 ## The pane
 
@@ -169,7 +169,7 @@ Off by default. Shortly before the cache would expire (5 minutes before on a 1h 
 
 On Opus 5.5 with a 1h TTL, the cache read for 150k tokens costs about $0.03 per successful ping. Rewriting that prefix after expiry costs about $1.20. If the model price is unknown, the ping total shows `n/a`.
 
-Keep Warm stops `keepWarmFor` after your last message. In a session Vitals joined without knowing when that was, it waits for your next message before the first ping, and the pane says so. A failed ping with no usage can retry after 30 seconds, then 60 seconds, for up to three attempts before that expiry. A ping that finds the cache already gone switches Keep Warm off.
+Keep Warm stops `keepWarmFor` after your last message. In a session Vitals joined without knowing when that was, it waits for your next message before the first ping, and the pane says so. A failed ping with no usage can retry after 30 seconds, then 60 seconds, for up to three attempts before that expiry. A ping that finds the cache already gone switches Keep Warm off. No ping goes while the 5-hour or weekly limit is at 80% or more (the pane says so): the rest of it is yours.
 
 ## Cold send guard
 
@@ -233,7 +233,7 @@ Vitals takes one band row above the prompt (its own), one pane (id `vitals`) and
 
 Alfred is the author's local assistant app. If you do not run it, leave `alfred` off and ignore this section.
 
-With `alfred` on, Vitals sends the session's usage reading to the local Alfred engine (`POST http://127.0.0.1:8765/api/konta/uzycie`, with the local token from `<alfredHome>/data/api.token`) at most once a minute per session: the config folder, the session id, each usage window (percent used and reset), the context window and the model id. Never the e-mail, a credential or anything said in the session. A down engine never holds anything up; the pane says when the last reading went. `alfredHome` and `alfredUrl` (or `ALFRED_URL`) point it elsewhere; `ALFRED_API_TOKEN` adds a bearer token.
+With `alfred` on, Vitals sends the session's usage reading to the local Alfred engine (`POST http://127.0.0.1:8765/api/konta/uzycie`, with the local token from `<alfredHome>/data/api.token`) at most once a minute per session: the config folder, the session id, each usage window (percent used and reset), the context (tokens, the window auto-compact counts against and its share, as the band shows it) and the model id. Never the e-mail or anything said in the session. A down engine never holds anything up; the pane says when the last reading went. `alfredHome` points to another folder; `alfredUrl` (or `ALFRED_URL`) to another port or name on this machine, and only there: a URL whose host is not `127.0.0.1`, `::1` or `localhost` gets nothing, neither the reading nor a token, and the session log says so once. `ALFRED_API_TOKEN` adds a bearer token, sent to the same local engine only. A token Alfred writes after the session started, or replaces (a 401 or 403), is read again at the next send.
 
 ## Honest by design
 

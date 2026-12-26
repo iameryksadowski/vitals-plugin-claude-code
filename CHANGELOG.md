@@ -10,10 +10,29 @@ All notable changes to this project are documented here. The format follows [Kee
 - The context reads as tokens out of the window, `Context 197k/400k` in the band and `ctx 197k/400k` in the status line, yellow at 90% of the auto-compact threshold and red at or past it.
 - The /context reading is taken every 30 seconds (was a minute), and at once when the live window moves.
 
+- The band separates its parts with ` · `, as the status line does. A less important part (the account) now drops before a more important one is said shorter, so the limits keep their reset times at 100 columns.
+- A band layout still equal to the old default (`cache, next, account, 5h, 7d, spend, context, compact`), in `bandFields` or kept for the account by `/vitals band`, reads as the new default. A layout you chose stays.
+- The context shows once the window it is counted against is read, so a 400K setup no longer flashes `197k/1M` at start.
+- Keep Warm sends no ping while the 5-hour or weekly limit is at 80% or more, and the pane says why.
+
 ### Fixed
 
+- "After compaction" stayed in the band for good when no message followed. It shows for one cache lifetime after the compaction, then the idle time since. A late compaction notice after the first reply no longer turns a warm cache cold, and a resume, a fork or a reply clears it.
+- A restart after a compaction brought back the context from before it: every compaction now removes the session from the kept figures, and drops the /context reading of the old conversation.
+- The kept figures of all sessions were read and written whole, so two sessions could drop each other's entry. Only this session's entry changes now, over the newest record.
+- After a Keep Warm ping kept the cache warm, the band and the cold send guard still followed the engine's older expiry and could say Cold. The ping's own expiry counts now.
+- The cold send guard let every message in the desktop app through, as its prompts come from the SDK host. It now holds them as it does at the terminal; scripts (`claude -p`) and automated prompts are still never held.
+- A refused first `/vitals compact` attempt cancelled the retry at the end of the turn. It stays pending until that retry.
+- Overlapping /context readings could put an older one back. A desktop change of the auto-compact window shows within one tick (15 seconds).
+- The Alfred reading carried the model's window, not the one the band shows. It sends the same window and share now. A token missing at the first send was never read again; it is now, and after a 401 or 403.
+- A failing part of the session start (a store, the usage reading, the account's files or git) could leave `/vitals` unregistered and the band without its timer. They come first now, and the account and branch load without holding up the start.
 - The window followed the first one a session saw. After the auto-compact window changed (`/autocompact`, the `/config` Auto-compact window row, the desktop app's Auto-compact selector), the band, the pane, the status line and the compact hint kept the old window. The window auto-compact counts against now wins, and all four read the same window and threshold.
 - A change of auto-compact or its window in `/config` shows at once, not at the next reading.
+
+### Security
+
+- The Alfred send goes only to this machine: with an `alfredUrl` or `ALFRED_URL` whose host is not `127.0.0.1`, `::1` or `localhost`, nothing is sent, neither the reading nor the local or bearer token.
+- The status line's folder in the temporary directory is made for this user alone (0700), and one that is a link or not a folder turns the line files off.
 
 ### Removed
 

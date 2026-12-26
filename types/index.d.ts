@@ -43,6 +43,8 @@ export type KeepWarm = {
   /** Attempts belong to one cache expiry, even if a fork leaves the engine reading unchanged. */
   attempts?: { expiresAt: number; count: number; retryAt: number }
   lastPingAt: number
+  /** Until when the last ping that hit keeps the cache warm (a fork leaves the engine's expiry unchanged); 0 or absent: none. */
+  warmUntil?: number
   /** Pings that found the cache already gone and paid a full write. */
   missed: number
 }
@@ -193,8 +195,8 @@ declare module 'claude-code' {
       who: Shaped<Who>
       layout: Shaped<Layout>
       alfred: Shaped<AlfredSend>
-      /** The context was compacted and no request has written its cache yet. */
-      compacted: Shaped<boolean>
+      /** When the context was compacted, while no request has written its cache yet; null otherwise. */
+      compacted: Shaped<number | null>
       ctxinfo: Shaped<ContextInfo | null>
       resumed: Shaped<number | null>
       tab: Shaped<PaneTab>

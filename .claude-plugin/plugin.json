@@ -136,7 +136,7 @@
     "compactHint": {
       "type": "string",
       "title": "Compact hint",
-      "description": "on: the band says when compacting is worth it (the cache is cold and the context large, or auto-compact is near) and the pane's Context tab offers Compact Now. off: no hint.",
+      "description": "on: the pane's Context tab says when compacting is worth it (the cache is cold and the context large, or auto-compact is near) and offers Compact Now; the band and the status line say it too where the compact field is shown (in the status line by default, in the band once added). off: no hint.",
       "default": "on",
       "options": [
         "on",

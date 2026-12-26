@@ -43,6 +43,8 @@ export type KeepWarm = {
   /** Attempts belong to one cache expiry, even if a fork leaves the engine reading unchanged. */
   attempts?: { expiresAt: number; count: number; retryAt: number }
   lastPingAt: number
+  /** Until when the last ping that hit keeps the cache warm (a fork leaves the engine's expiry unchanged); 0 or absent: none. */
+  warmUntil?: number
   /** Pings that found the cache already gone and paid a full write. */
   missed: number
 }
@@ -102,21 +104,6 @@ export type Layout = { band: string[] | null; line: string[] | null; status: 'au
 /** The last usage reading sent to the local Alfred engine: when, and how it went. */
 export type AlfredSend = { at: number; ok: boolean; status: number; error: string | null; sent: number }
 
-/** One moment of the session's timeline: a message sent, or a reply with how long it took and how many tools it ran. */
-export type TimelineEntry = {
-  at: number
-  /**
-   * Who sent it: you, Claude's reply, another Claude session, a subagent handing back, a background
-   * task finishing, a scheduled or looped prompt, or the app itself.
-   */
-  who: 'you' | 'claude' | 'session' | 'agent' | 'task' | 'schedule' | 'system'
-  text: string | null
-  ms: number | null
-  tools: number | null
-  /** The sending session, for a message from another session. */
-  from?: string | null
-}
-
 /**
  * The context as /context counts it, read now and then: the auto-compact
  * threshold in tokens (null when auto-compact is off or unknown), whether it
@@ -128,7 +115,10 @@ export type ContextInfo = {
   total: number
   autoOn: boolean | null
   threshold: number | null
+  /** The window auto-compact counts against: the compaction window (/autocompact, the Auto-compact window row) or the model's own. */
   window: number
+  /** The model window the engine reported with it; when the live one differs the reading is stale. */
+  live: number
   /** What occupies the window now, as /context lists it: no free space, reserve or deferred schemas. */
   categories: Array<{ name: string; tokens: number }>
   /** Tool schemas loaded on demand: outside the window until searched for. */
@@ -140,7 +130,7 @@ export type ContextInfo = {
 }
 
 /** The pane's open tab. */
-export type PaneTab = 'now' | 'context' | 'cost' | 'timeline' | 'settings'
+export type PaneTab = 'now' | 'context' | 'cost' | 'settings'
 
 /** One usage window of the account, as the API reports it. */
 export type VitalsLimit = { kind: string; percentUsed: number; resetsAt: string | null }
@@ -205,9 +195,8 @@ declare module 'claude-code' {
       who: Shaped<Who>
       layout: Shaped<Layout>
       alfred: Shaped<AlfredSend>
-      /** The context was compacted and no request has written its cache yet. */
-      compacted: Shaped<boolean>
-      timeline: Shaped<TimelineEntry[]>
+      /** When the context was compacted, while no request has written its cache yet; null otherwise. */
+      compacted: Shaped<number | null>
       ctxinfo: Shaped<ContextInfo | null>
       resumed: Shaped<number | null>
       tab: Shaped<PaneTab>

@@ -46,3 +46,28 @@ export const alfredBody = (a: AlfredInput) => {
 /** `~/x` and `$HOME/x` under the person's home. */
 export const homePath = (p: string, home: string | undefined): string =>
   p.replace(/^(~|\$HOME|\$\{HOME\})(?=\/|$)/, (home ?? '').replace(/\/+$/, ''))
+
+/** The host of a URL as a URL parser reads it, brackets left out; '' when it is no URL. */
+export const hostOf = (url: string): string => {
+  try {
+    return new URL(url.trim()).hostname.replace(/^\[|\]$/g, '')
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Whether a URL points at this machine: http or https to exactly 127.0.0.1,
+ * ::1 or localhost, with no user or password. Read as a URL parser reads it,
+ * so `http://x\@127.0.0.1` (host `x`) or `127.0.0.1.evil.com` is not.
+ */
+export const isLoopback = (url: string): boolean => {
+  try {
+    const u = new URL(url.trim())
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    if (u.username || u.password) return false
+    return ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname)
+  } catch {
+    return false
+  }
+}

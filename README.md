@@ -1,8 +1,8 @@
 # Vitals
 
-**The session's vital signs for Claude Code**, in one row above the prompt: is the prompt cache still warm, what will the next message cost, how much of your usage limit is left and when it resets, how full the context is and whether now is a good moment to compact. Everything else is one click away in a side pane.
+**The session's vital signs for Claude Code**, in one compact row above the prompt: is the prompt cache still warm, how much of your usage limits is left and when they reset, and how full the context is against the window Claude Code compacts at (`Context 197k/400k`). What the next message costs and whether now is a good moment to compact are one field or one click away, in the side pane.
 
-[![Version](https://img.shields.io/badge/version-0.7.3-10b981)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.8.0-10b981)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](LICENSE)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-2.1.287%2B-18181b)](https://github.com/anthropics/claude-code)
 
@@ -38,26 +38,32 @@ Vitals was called Cache Meter until 0.6.0. Run `claude plugin uninstall cache-me
 
 ## What it shows
 
+By default the band reads, left to right: `cache, 5h, 7d, spend, context, account`.
+
+```
+● Cache Warm 42m left · 5-Hour 34% 1h 40m · Weekly 55% 1d 14h · Context 197k/400k · B
+```
+
 | Part | Shows |
 | --- | --- |
 | **Cache** | Warm with the time left (a warning color in the last 10 minutes, last minute on a 5m TTL), or cold with the idle time. A compaction turns the cache cold only once its summary replaces the conversation. |
-| **Next** | What re-sending the context costs while warm (cache read), and in the last minutes what it will cost once cold (cache write). |
-| **Account and limits** | Which account the session runs on, when you run more than one (see [Accounts](#accounts)), and percent used with the time to reset for each limit your plan reports (an Ultra plan reports only the weekly one). Warning at 80%, error at 95%. Resets read as `6d 15h`, within a day as `14h 20m`. |
-| **Context** | Tokens in the context and their share of the window. |
-| **Compact** | A hint, with the reason, only when compacting is worth it. See [Compaction](#compaction). |
+| **Limits** | Percent used with the time to reset for each limit your plan reports (an Ultra plan reports only the weekly one). Warning at 80%, error at 95%. Resets read as `6d 15h`, within a day as `14h 20m`. |
+| **Context** | Tokens in the context out of the window Claude Code counts them against: the auto-compact window when one is set (`/autocompact`, the `/config` Auto-compact window row, the desktop app's Auto-compact selector), else the model's own. Yellow at 90% of the auto-compact threshold, red at or past it. A changed window shows within seconds. |
+| **Account** | Which account the session runs on, when you run more than one (see [Accounts](#accounts)). |
 
-As the window narrows, parts drop out strictly by priority: the cache state stays longest, then the account, its main limit and the context, then the next message cost and the compact hint.
+`next` (what the next message costs) and `compact` (a hint, with the reason, only when compacting is worth it, see [Compaction](#compaction)) are one `/vitals band show next compact` away; see [Fields](#fields).
+
+As the window narrows, parts drop out strictly by priority: the cache state stays longest, then the context and the main limit, then the next price and the compact hint, then the other limits and the account. A less important part drops before a more important one is said shorter; a limit loses its reset time only to stay in the band.
 
 ## The pane
 
-**Details**, or `/vitals`, opens a side pane with five tabs. `/vitals now`, `/vitals context`, `/vitals cost`, `/vitals timeline` and `/vitals settings` open it on one.
+**Details**, or `/vitals`, opens a side pane with four tabs. `/vitals now`, `/vitals context`, `/vitals cost` and `/vitals settings` open it on one.
 
 | Tab | Shows |
 | --- | --- |
 | Now | The prompt cache with its TTL bar, what the next message costs warm and cold, every usage limit, the account (its label with a field to rename it, its id, the e-mail) and the session (mode, output style, folder and branch) |
-| Context | How full the context is, auto-compact (on or off, and at what share) with a switch, the compact advice with **Compact Now**, what fills the window (as `/context` counts it, estimated locally; tool schemas loaded on demand and the auto-compact reserve are listed apart, since they take no room) and the heaviest MCP servers, connectors named by their tools |
+| Context | How full the context is against the same window as the band, auto-compact (on or off, and at what share) with a switch, the compact advice with **Compact Now**, what fills the window (as `/context` counts it, estimated locally; tool schemas loaded on demand and the auto-compact reserve are listed apart, since they take no room) and the heaviest MCP servers, connectors named by their tools |
 | Cost | Requests, cache hit rate, tokens read, written and uncached, what caching saved, cold writes paid, the last request, the session total |
-| Timeline | The newest first: when each message went and how it opens, who sent it (you, another Claude session, a finished task, a scheduled prompt or the app), how long each reply took with its opening line and tool count, and the breaks after which the cache had gone cold |
 | Settings | Where the status line is drawn, Keep Warm, the cold send guard, the compact hint, the Alfred send |
 
 ## Compaction
@@ -68,7 +74,7 @@ Compacting costs about one pass over the context, so it is cheapest at a break y
 - **auto-compact is near** (within 10 points of its threshold): better now, at a natural break, than mid-task;
 - **auto-compact is off** and the context is over 80%.
 
-Then the band shows `Compact` with the reason.
+Then the `compact` field (in the status line by default, in the band once shown with `/vitals band show compact`) says `Compact` with the reason, and the pane's Context tab gives the advice. Near the threshold the band's context also turns yellow, and red once it is reached.
 
 ```
 /vitals compact                   compact now, as /compact does (or Compact Now in the pane); anything after it is refused
@@ -79,7 +85,7 @@ Then the band shows `Compact` with the reason.
 
 ## Status line
 
-One line with the fields you pick, in the order you pick. By default: account, model with its version, effort, cache, next message cost, the 5-hour and weekly limits with their reset, context share, compact hint and git branch.
+One line with the fields you pick, in the order you pick. By default: account, model with its version, effort, cache, next message cost, the 5-hour and weekly limits with their reset, context (`ctx 197k/400k`), compact hint and git branch.
 
 | Where | How it is drawn |
 | --- | --- |
@@ -114,7 +120,7 @@ The band and the status line take the same fields. The band keeps them by priori
 | `dir`, `branch` | Working folder and git branch |
 | `cache` | Prompt cache warm or cold, with time left or idle time |
 | `next`, `ifcold` | What the next message costs now, and once the cache is cold |
-| `context` | Context tokens and share of the window |
+| `context` | Context tokens out of the window auto-compact counts against (`197k/400k`), yellow near the threshold, red at it |
 | `compact` | The compact hint, only when it is worth it |
 | `hit` | Cache hit rate of the session |
 | `5h`, `7d`, `spend` | Usage limits with their reset, each only where your plan reports it |
@@ -163,7 +169,7 @@ Off by default. Shortly before the cache would expire (5 minutes before on a 1h 
 
 On Opus 5.5 with a 1h TTL, the cache read for 150k tokens costs about $0.03 per successful ping. Rewriting that prefix after expiry costs about $1.20. If the model price is unknown, the ping total shows `n/a`.
 
-Keep Warm stops `keepWarmFor` after your last message. In a session Vitals joined without knowing when that was, it waits for your next message before the first ping, and the pane says so. A failed ping with no usage can retry after 30 seconds, then 60 seconds, for up to three attempts before that expiry. A ping that finds the cache already gone switches Keep Warm off.
+Keep Warm stops `keepWarmFor` after your last message. In a session Vitals joined without knowing when that was, it waits for your next message before the first ping, and the pane says so. A failed ping with no usage can retry after 30 seconds, then 60 seconds, for up to three attempts before that expiry. A ping that finds the cache already gone switches Keep Warm off. No ping goes while the 5-hour or weekly limit is at 80% or more (the pane says so): the rest of it is yours.
 
 ## Cold send guard
 
@@ -191,7 +197,7 @@ All in `/plugin configure vitals@vitals`, stored as `pluginConfigs` in your user
 | `guard` | `off`, `confirm`, `warn` | `off` |
 | `keepWarm` | `off`, `on` | `off` |
 | `keepWarmFor` | `1h`, `2h`, `4h`, `8h` | `2h` after your last message |
-| `bandFields` | fields, in order | `cache, next, account, 5h, 7d, spend, context, compact` |
+| `bandFields` | fields, in order | `cache, 5h, 7d, spend, context, account` |
 | `lineFields` | fields, in order | `account, model, effort, cache, next, 5h, 7d, context, compact, branch` |
 | `statusLine` | `auto`, `on`, `off` | `auto`: the terminal script only |
 | `resetStyle` | `auto`, `countdown`, `clock`, `both` | `auto`: a countdown, `6d 15h` or `14h 20m` |
@@ -227,7 +233,7 @@ Vitals takes one band row above the prompt (its own), one pane (id `vitals`) and
 
 Alfred is the author's local assistant app. If you do not run it, leave `alfred` off and ignore this section.
 
-With `alfred` on, Vitals sends the session's usage reading to the local Alfred engine (`POST http://127.0.0.1:8765/api/konta/uzycie`, with the local token from `<alfredHome>/data/api.token`) at most once a minute per session: the config folder, the session id, each usage window (percent used and reset), the context window and the model id. Never the e-mail, a credential or anything said in the session. A down engine never holds anything up; the pane says when the last reading went. `alfredHome` and `alfredUrl` (or `ALFRED_URL`) point it elsewhere; `ALFRED_API_TOKEN` adds a bearer token.
+With `alfred` on, Vitals sends the session's usage reading to the local Alfred engine (`POST http://127.0.0.1:8765/api/konta/uzycie`, with the local token from `<alfredHome>/data/api.token`) at most once a minute per session: the config folder, the session id, each usage window (percent used and reset), the context (tokens, the window auto-compact counts against and its share, as the band shows it) and the model id. Never the e-mail or anything said in the session. A down engine never holds anything up; the pane says when the last reading went. `alfredHome` points to another folder; `alfredUrl` (or `ALFRED_URL`) to another port or name on this machine, and only there: a URL whose host is not `127.0.0.1`, `::1` or `localhost` gets nothing, neither the reading nor a token, and the session log says so once. `ALFRED_API_TOKEN` adds a bearer token, sent to the same local engine only. A token Alfred writes after the session started, or replaces (a 401 or 403), is read again at the next send.
 
 ## Honest by design
 

@@ -175,7 +175,7 @@ test('the band joins pieces with one space and parts with the separator, nothing
   expect(pieces.filter(p => p.t === GAP).length).toBe(2)
   expect(widthOf(seg('a', 0, 'Weekly', '13%', '1d 1h'))).toBe('Weekly 13% 1d 1h'.length)
   expect(widthOf(seg('a', 0))).toBe(0)
-  expect(SEP.trim()).toBe('│')
+  expect(SEP.trim()).toBe('·')
 })
 
 test('the band keeps parts by priority, in reading order, and never drops the first', () => {
@@ -215,4 +215,22 @@ test('a band too narrow for every part says them shorter before dropping one', (
   const tight = fit(segs, 44, 0)
   expect(tight.shown.map(s => s.key)).toEqual(['cache', '7d', 'context'])
   expect(tight.shown[2]!.pieces.map(x => x.t)).toEqual(['Context', '14%'])
+})
+
+test('a less important part drops before a more important one is said shorter', () => {
+  const p = (t: string) => ({ t })
+  const segs: Segment[] = [
+    { key: 'cache', prio: 0, pieces: [p('●'), p('Cache'), p('Warm'), p('42m left')] },
+    { key: '5h', prio: 1, pieces: [p('5-Hour'), p('34%'), p('2h 10m')], short: [p('5-Hour'), p('34%')] },
+    { key: '7d', prio: 3, pieces: [p('Weekly'), p('55%'), p('1d 8h')], short: [p('Weekly'), p('55%')] },
+    { key: 'context', prio: 1, pieces: [p('Context'), p('197k/400k')] },
+    { key: 'account', prio: 4, pieces: [p('B')] },
+  ]
+  const text = (r: { shown: Segment[] }) => r.shown.map(s => s.pieces.map(x => x.t).join(' ')).join(SEP)
+  // 100 columns less the row's padding and Details: everything, each limit with its reset.
+  expect(text(fit(segs, 98, 9))).toBe('● Cache Warm 42m left · 5-Hour 34% 2h 10m · Weekly 55% 1d 8h · Context 197k/400k · B')
+  // A little narrower: the account goes, the resets stay.
+  expect(text(fit(segs, 92, 9))).toBe('● Cache Warm 42m left · 5-Hour 34% 2h 10m · Weekly 55% 1d 8h · Context 197k/400k')
+  // Narrower still: the weekly limit is said shorter before it goes.
+  expect(text(fit(segs, 85, 9))).toBe('● Cache Warm 42m left · 5-Hour 34% 2h 10m · Weekly 55% · Context 197k/400k')
 })

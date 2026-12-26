@@ -1,15 +1,14 @@
 import { atom, read, update } from 'claude-code'
-import type { CommandRunInput, EngineInterface, Register, RenderChildren, SessionMeasureInput } from 'claude-code'
+import type { CommandRunInput, EngineInterface, Register, RenderChildren, SessionMeasureInput, SessionPromptCache } from 'claude-code'
 
 import { meterApi, setLatest, shareOf } from './share'
-import type { AlfredSend, CacheFacts, ContextInfo, EngineCache, KeepWarm, Layout, Limit, PaneTab, RepoPrefs, Stats, TimelineEntry, Who } from '../types'
-import { ALFRED_EVERY_MS, alfredBody, homePath } from './alfred'
-import { adviceOf, autoPct, mcpLabel, sharePct, splitRows } from './context'
-import { WHO_NAME, firstLine, plain, promptEntry, stampOf } from './timeline'
+import type { AlfredSend, CacheFacts, ContextInfo, EngineCache, KeepWarm, Layout, Limit, PaneTab, RepoPrefs, Stats, Who } from '../types'
+import { ALFRED_EVERY_MS, alfredBody, homePath, hostOf, isLoopback } from './alfred'
+import { adviceOf, autoPct, effectiveContext, mcpLabel, sharePct, splitRows } from './context'
 import { SEP, fit, spaced } from './band'
 import type { Segment } from './band'
 import {
-  BAND_DEFAULT, FIELDS, FIELD_INFO, LINE_DEFAULT, MODE_NAME, PRIO, accountOf, fieldsOr, lineOf, loginFileOf, parseFields, piecesOf,
+  BAND_DEFAULT, FIELDS, FIELD_INFO, LINE_DEFAULT, MODE_NAME, PRIO, accountOf, bandOr, fieldsOr, isOldBand, lineOf, loginFileOf, parseFields, piecesOf,
 } from './fields'
 import type { Field, LineData, ResetStyle } from './fields'
 import {
@@ -29,7 +28,11 @@ const TITLE = 'Vitals'
 /** How often the band redraws, so the countdown and the warm-to-cold flip stay current. */
 const TICK_MS = 15_000
 const MAX_PING_ATTEMPTS = 3
-const ARGS = '[now|context|cost|timeline|settings] | account [name|reset] | compact | autocompact [on|off] | [warm|guard] [on|off] | [warm|guard] repo [on|off|reset] | [band|line] [show|hide|set|reset] [fields] | line [on|off|auto] | fields'
+/** After a refused /vitals compact with no end of turn, the last try comes this much later. */
+const COMPACT_RETRY_MS = 5_000
+/** Keep Warm sends no ping while the 5-hour or weekly limit is used this far (percent). */
+const PING_LIMIT_AT = 80
+const ARGS = '[now|context|cost|settings] | account [name|reset] | compact | autocompact [on|off] | [warm|guard] [on|off] | [warm|guard] repo [on|off|reset] | [band|line] [show|hide|set|reset] [fields] | line [on|off|auto] | fields'
 /** The fork Keep Warm sends: the session's own prefix plus this, so the reply stays one word. */
 const PING = 'Cache keep-alive ping from the Vitals plugin. Reply with the single word OK and nothing else.'
 
@@ -53,21 +56,17 @@ const EMPTY_LAYOUT: Layout = { band: null, line: null, status: null }
 const layout = atom({ plugin: 'vitals', key: 'layout' } as const, EMPTY_LAYOUT, { shape: 'layout-1' })
 const EMPTY_ALFRED: AlfredSend = { at: 0, ok: false, status: 0, error: null, sent: 0 }
 const alfred = atom({ plugin: 'vitals', key: 'alfred' } as const, EMPTY_ALFRED, { shape: 'alfred-1' })
-const compacted = atom({ plugin: 'vitals', key: 'compacted' } as const, false, { shape: 'compacted-1' })
-const timeline = atom({ plugin: 'vitals', key: 'timeline' } as const, [] as TimelineEntry[], { shape: 'timeline-2' })
-const ctxinfo = atom({ plugin: 'vitals', key: 'ctxinfo' } as const, null as ContextInfo | null, { shape: 'ctxinfo-2' })
+/** When the main conversation was last compacted, until a request writes the summary's cache; null otherwise. */
+const compacted = atom({ plugin: 'vitals', key: 'compacted' } as const, null as number | null, { shape: 'compacted-2' })
+const ctxinfo = atom({ plugin: 'vitals', key: 'ctxinfo' } as const, null as ContextInfo | null, { shape: 'ctxinfo-3' })
 /** When the transcript was last written, for a session Vitals joined late (a reload, an install mid-session). */
 const resumed = atom({ plugin: 'vitals', key: 'resumed' } as const, null as number | null, { shape: 'resumed-1' })
-const tab = atom({ plugin: 'vitals', key: 'tab' } as const, 'now' as PaneTab, { shape: 'tab-1' })
+const tab = atom({ plugin: 'vitals', key: 'tab' } as const, 'now' as PaneTab, { shape: 'tab-2' })
 const TABS: ReadonlyArray<{ id: PaneTab; label: string }> = [
-  { id: 'now', label: 'Now' }, { id: 'context', label: 'Context' }, { id: 'cost', label: 'Cost' }, { id: 'timeline', label: 'Timeline' }, { id: 'settings', label: 'Settings' },
+  { id: 'now', label: 'Now' }, { id: 'context', label: 'Context' }, { id: 'cost', label: 'Cost' }, { id: 'settings', label: 'Settings' },
 ]
-/** Entries the timeline keeps: the newest. */
-const TIMELINE_MAX = 80
-/** Entries the pane lists, the newest first. */
-const TIMELINE_SHOWN = 30
-/** How often the /context-style breakdown is read again, at most. */
-const CTX_EVERY_MS = 60_000
+/** How often the /context-style breakdown is read again, at most: each tick, so a changed auto-compact window shows within one. */
+const CTX_EVERY_MS = 14_000
 /** The last request of each recent session, so a session that comes back knows how long the cache has been idle. */
 const SESSIONS_KEY = 'sessions'
 const SESSIONS_MAX = 40
@@ -120,18 +119,23 @@ type Settings = {
 }
 /**
  * What the module keeps between calls in this load: what is pinned and written (and when the file was
- * last seen), Alfred's last send, tools run this turn, and the cold send the person was already told about.
+ * last seen), Alfred's last send, and the cold send the person was already told about.
  */
 type Mem = {
   pinned: string | undefined
   written?: { path: string; text: string; checkedAt: number }
   lineDir?: string
+  /** The line folder was checked: this user's, no link. */
+  lineDirOk?: boolean
   alfredAt: number
   token: string | null
-  tools: number
   compactPending: boolean
   /** The session and last request a held cold send followed: its resend goes through. */
   acked: string | null
+  /** When this session last saw its main conversation compacted (0: never). */
+  lastCompactAt: number
+  /** Whether the Alfred URL was already reported as not local. */
+  alfredWarned: boolean
 }
 /** Keep Warm's one ping in flight, so ticks never overlap one. */
 type PingRun = { busy: boolean }
@@ -159,16 +163,29 @@ const guardModeOf = (on: boolean | null, cfg: Settings): GuardMode =>
 /** The model as people name it, never a raw id where a name can be read. */
 const nameOf = (v: CacheView): string => v.price?.name ?? modelName(v.model) ?? v.model ?? 'Unknown model'
 
+/**
+ * The engine's cache reading with Keep Warm's own pings counted in: a fork
+ * leaves the engine's expiry where the last main request put it, so a ping
+ * that hit keeps the cache warm until `warmUntil` though the engine says less.
+ */
+const withPings = (cache: SessionPromptCache | undefined, w: KeepWarm, now: number): SessionPromptCache | undefined => {
+  if (!cache || !w.warmUntil || w.warmUntil <= now || w.warmUntil <= (cache.expiresAt ?? 0)) return cache
+  return { ...cache, isWarm: true, expiresAt: w.warmUntil }
+}
+
 /** Everything the band, the pane and the guard read, at one moment. */
 async function snapshot($: EngineInterface, cfg: Settings, measurement?: SessionMeasureInput) {
   const ls = await read($, limits)
   const eng = await read($, engine)
   const usage = measurement ?? await $.session.usage().catch(() => null)
-  const live = usage?.context ?? { window: 0 }
-  const cache = cfg.ttl === 'auto' ? usage?.promptCache : undefined
-  const ttl = resolveTtl(cfg.ttl, ls, cache?.ttl ?? eng.ttl)
+  const info = await read($, ctxinfo)
+  // One window and one threshold for everything drawn: the one auto-compact counts against.
+  const eff = effectiveContext(usage?.context ?? { window: 0 }, info)
+  const live = eff.context
   const now = await $.clock.now()
   const w = await read($, warm)
+  const cache = cfg.ttl === 'auto' ? withPings(usage?.promptCache, w, now) : undefined
+  const ttl = resolveTtl(cfg.ttl, ls, cache?.ttl ?? eng.ttl)
   const r = await read($, repo)
   const h = await read($, holds)
   const f = await read($, facts)
@@ -179,8 +196,8 @@ async function snapshot($: EngineInterface, cfg: Settings, measurement?: Session
   let view: CacheView = switched && base.state !== 'none' ? { ...base, state: 'cold', leftMs: 0 } : base
   const st = await read($, stats)
   const me = await followRename($, await read($, who))
-  const wasCompacted = await read($, compacted)
-  const info = await read($, ctxinfo)
+  const compactedAt = await read($, compacted)
+  const wasCompacted = compactedAt != null
   // After a compaction, or a session that has replied but lost when, the cache holds nothing of this context:
   // it is cold, only how long it has been idle is unknown. Right after a compaction the engine has no live
   // count until the next reply, so the /context estimate stands in.
@@ -190,17 +207,26 @@ async function snapshot($: EngineInterface, cfg: Settings, measurement?: Session
     // A live cache can be available even when Vitals joined after the last reply.
     const lastAt = cache?.expiresAt != null ? cache.expiresAt - TTL_MS[ttl] : since ?? now
     const model = me.model ?? st.last?.model ?? (await $.session.model().catch(() => null))
-    view = viewOf({ lastAt: Math.max(1, lastAt), ctx: tokens, window: live.window || info?.window || 0, model, effort: me.effort }, now, ttl, cache)
+    view = viewOf({ lastAt: Math.max(1, lastAt), ctx: tokens, window: live.window, model, effort: me.effort }, now, ttl, cache)
     if (!since && !cache?.expiresAt && view.state === 'cold') view.why = 'unknown'
   }
-  if (view.state === 'none' && (wasCompacted || st.requests > 0) && tokens) {
+  if (view.state === 'none' && (wasCompacted || (st.requests > 0 && tokens))) {
     const model = me.model ?? st.last?.model ?? (await $.session.model().catch(() => null))
-    const cold = viewOf({ lastAt: 1, ctx: tokens, window: live.window || info?.window || 0, model, effort: me.effort }, now, ttl)
-    view = { ...cold, state: 'cold', idleMs: 0, leftMs: 0, why: wasCompacted ? 'compacted' : 'unknown' }
+    // Right after a compaction the summary's size may not be known yet: cold all the same, with no price.
+    const sized = viewOf({ lastAt: 1, ctx: tokens, window: live.window, model, effort: me.effort }, now, ttl)
+    const cold = tokens ? sized : { ...sized, warm: null, cold: null }
+    // Within one TTL of a compaction its summary is what goes cold; after that the time idle since it says more.
+    const recent = compactedAt != null && now - compactedAt < TTL_MS[ttl]
+    view = compactedAt != null && !recent
+      ? { ...cold, state: 'cold', idleMs: now - compactedAt, leftMs: 0 }
+      : { ...cold, state: 'cold', idleMs: 0, leftMs: 0, why: wasCompacted ? 'compacted' : 'unknown' }
   }
-  const facts4 = { context: live, autoOn: info?.autoOn ?? null, threshold: info?.threshold ?? null }
+  // The window kept with the last request may predate a change of the auto-compact window: the live one wins.
+  if (view.state !== 'none' && live.window && view.window !== live.window) view = { ...view, window: live.window }
+  const facts4 = { context: live, autoOn: eff.autoOn, threshold: eff.threshold }
   return {
-    ls, ttl, now, w, view, switched, live, info, cache, facts: f, since,
+    ls, ttl, now, w, view, switched, live, info, cache, facts: f, since, stale: eff.stale, windowKnown: info != null,
+    autoTokens: eff.autoOn === false ? null : eff.threshold,
     advice: cfg.compact.on ? adviceOf(view, facts4, cfg.compact.coldAt) : null,
     share: sharePct(view, facts4),
     autoAt: autoPct(facts4),
@@ -243,6 +269,8 @@ const lineData = (s: Snapshot, cfg: Settings): LineData => {
     hit: s.st.requests > 0 && inputs > 0 ? pctDown(s.st.read, inputs) : null,
     context: s.live,
     advice: s.advice,
+    autoAt: s.autoTokens,
+    windowKnown: s.windowKnown,
     limits: s.ls,
     now: s.now,
     total: s.total,
@@ -305,6 +333,31 @@ async function hasLineScript($: EngineInterface): Promise<boolean> {
 }
 
 /**
+ * The line files' folder, for this user alone: made 0700 when missing, and
+ * never one that is a link or no folder (a shared /tmp on Linux), which turns
+ * the files off. `$.fs.write` itself follows no link at the file.
+ */
+async function ensureLineDir($: EngineInterface, mem: Mem): Promise<boolean> {
+  if (!mem.lineDir) return false
+  if (mem.lineDirOk) return true
+  try {
+    let at = await $.fs.stat(mem.lineDir).catch(() => null)
+    if (!at) {
+      await $.process.run(['mkdir', '-p', '-m', '700', mem.lineDir], { timeoutMs: 3000 })
+      at = await $.fs.stat(mem.lineDir).catch(() => null)
+    }
+    if (!at || at.isLink || at.kind !== 'dir') {
+      mem.lineDir = undefined
+      return false
+    }
+    mem.lineDirOk = true
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
  * Draws the status line where it is wanted: written for the account's
  * statusLine script (the terminal), and pinned under the prompt only when
  * asked (`on`), since the band above the prompt already shows it. `force`
@@ -337,6 +390,7 @@ async function refreshLine($: EngineInterface, cfg: Settings, mem: Mem, measurem
       write = !(await $.fs.exists(path).catch(() => true))
     }
     if (write) {
+      if (!(await ensureLineDir($, mem))) return false
       await $.fs.write(path, text)
       mem.written = { path, text, checkedAt: now }
     }
@@ -358,11 +412,24 @@ async function sendAlfred($: EngineInterface, cfg: Settings, mem: Mem, force = f
   if (!force && mem.alfredAt && now - mem.alfredAt < ALFRED_EVERY_MS) return
   mem.alfredAt = now
   try {
+    // The local token and the usage go only to this machine: a URL elsewhere gets nothing.
+    const url = (await $.env.get('ALFRED_URL')) || cfg.alfred.url
+    if (!isLoopback(url)) {
+      if (!mem.alfredWarned) {
+        mem.alfredWarned = true
+        $.ui.log(`Vitals: Alfred is at ${hostOf(url) || 'an address'} that is not this machine, so no usage is sent there. alfredUrl and ALFRED_URL take only 127.0.0.1, ::1 or localhost.`)
+      }
+      await update($, alfred, a => ({ ...a, at: now, ok: false, status: 0, error: 'Not sent: the Alfred URL is not on this machine' }))
+      return
+    }
     const u = await $.session.usage()
     const w = await read($, who)
-    const body = alfredBody({ configDir: w.configDir, session: await $.session.id(), model: await $.session.model(), limits: u.rateLimits, context: u.context })
+    // The same window and share the band shows: the auto-compact window, not the model's.
+    const context = effectiveContext(u.context, await read($, ctxinfo)).context
+    const body = alfredBody({ configDir: w.configDir, session: await $.session.id(), model: await $.session.model(), limits: u.rateLimits, context })
     if (!body) return
-    if (mem.token === null) {
+    // Alfred may write its token after this session started: an empty read is tried again next time.
+    if (!mem.token) {
       const home = await $.env.get('HOME')
       try {
         mem.token = (await $.fs.read(`${homePath(cfg.alfred.home, home)}/data/api.token`)).trim()
@@ -374,8 +441,9 @@ async function sendAlfred($: EngineInterface, cfg: Settings, mem: Mem, force = f
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (mem.token) headers['X-Alfred-Local-Token'] = mem.token
     if (bearer) headers['Authorization'] = `Bearer ${bearer}`
-    const url = (await $.env.get('ALFRED_URL')) || cfg.alfred.url
     const r = await $.http.fetch(`${url.replace(/\/+$/, '')}/api/konta/uzycie`, { method: 'POST', headers, body: JSON.stringify(body) })
+    // A refused token may have been replaced: read it again before the next send.
+    if (r.status === 401 || r.status === 403) mem.token = null
     await update($, alfred, a => ({ at: now, ok: r.ok, status: r.status, error: r.ok ? null : r.text.slice(0, 200), sent: a.sent + (r.ok ? 1 : 0) }))
   } catch (err) {
     await update($, alfred, a => ({ ...a, at: now, ok: false, status: 0, error: String(err instanceof Error ? err.message : err).slice(0, 200) }))
@@ -408,7 +476,8 @@ async function patchStore<T>($: EngineInterface, key: string, change: (held: unk
 const layoutOf = (stored: unknown): Layout => {
   const l = (stored ?? {}) as Partial<Layout>
   return {
-    band: Array.isArray(l.band) ? parseFields(l.band.join(',')).fields : null,
+    // A band stored as the old default was never chosen by hand: it follows the settings, today's default.
+    band: Array.isArray(l.band) ? ((f => (isOldBand(f) ? null : f))(parseFields(l.band.join(',')).fields)) : null,
     line: Array.isArray(l.line) ? parseFields(l.line.join(',')).fields : null,
     status: l.status === 'auto' || l.status === 'on' || l.status === 'off' ? l.status : null,
   }
@@ -435,7 +504,7 @@ async function openPane($: EngineInterface, to?: PaneTab) {
   return $.ui.open({ id: PANE, title: TITLE })
 }
 
-/** Reads the context as /context counts it (estimated locally, no request), at most once a minute unless forced. */
+/** Reads the context as /context counts it (estimated locally, no request), at most every 30 seconds unless forced; at once when the live window moved. */
 async function refreshContext($: EngineInterface, force = false): Promise<void> {
   try {
     const now = await $.clock.now()
@@ -443,7 +512,12 @@ async function refreshContext($: EngineInterface, force = false): Promise<void> 
     if (!force && had && now - had.at < CTX_EVERY_MS) return
     const u = await $.session.usage({ breakdown: 'summary' })
     const b = u.context.breakdown
-    if (!b) return
+    if (!b) {
+      // No breakdown on this host: the live window is all there is to know, and it is known now.
+      const bare: ContextInfo = { at: now, total: u.context.tokens ?? 0, autoOn: null, threshold: null, window: u.context.window, live: u.context.window, categories: [], deferred: 0, buffer: 0, mcp: [] }
+      await update($, ctxinfo, old => (old && old.at > now ? old : bare))
+      return
+    }
     const byServer = new Map<string, { tokens: number; deferred: number; tools: string[] }>()
     for (const t of b.mcpTools ?? []) {
       const s = byServer.get(t.serverName) ?? { tokens: 0, deferred: 0, tools: [] }
@@ -458,7 +532,8 @@ async function refreshContext($: EngineInterface, force = false): Promise<void> 
       total: b.totalTokens,
       autoOn: b.isAutoCompactEnabled,
       threshold: b.isAutoCompactEnabled ? (b.autoCompactThreshold ?? null) : null,
-      window: b.maxTokens || u.context.window,
+      window: b.rawMaxTokens || b.maxTokens || u.context.window,
+      live: u.context.window,
       categories: rows.used,
       deferred: rows.deferred,
       buffer: rows.buffer,
@@ -467,29 +542,47 @@ async function refreshContext($: EngineInterface, force = false): Promise<void> 
         .sort((x, y) => y.tokens - x.tokens || y.deferred - x.deferred)
         .slice(0, 6),
     }
-    await update($, ctxinfo, () => info)
+    // Readings overlap: an older one never replaces a newer one.
+    await update($, ctxinfo, old => (old && old.at > info.at ? old : info))
   } catch {
     // no breakdown: the hint falls back to the context share alone
   }
 }
 
-/** Adds one moment to the timeline, the newest kept. */
-async function remember($: EngineInterface, entry: TimelineEntry): Promise<void> {
-  await update($, timeline, list => [...list, entry].slice(-TIMELINE_MAX))
-}
-
 
 /** Keeps when this session's last request started and how big it was, for when the session comes back. */
-async function keepLast($: EngineInterface, f: CacheFacts): Promise<void> {
+async function keepLast($: EngineInterface, f: CacheFacts | null): Promise<void> {
   try {
     const id = await $.session.id()
-    const all = ((await $.store.get(SESSIONS_KEY)) ?? {}) as Record<string, CacheFacts>
-    all[id] = f
-    const kept = Object.entries(all).sort((a, b) => b[1].lastAt - a[1].lastAt).slice(0, SESSIONS_MAX)
-    await $.store.set(SESSIONS_KEY, Object.fromEntries(kept))
+    // Other sessions write the same record: only this session's entry changes, over the newest one stored.
+    await patchStore($, SESSIONS_KEY, held => {
+      const all = { ...((held ?? {}) as Record<string, CacheFacts>) }
+      if (f) all[id] = f
+      else delete all[id]
+      const kept = Object.entries(all).sort((a, b) => b[1].lastAt - a[1].lastAt).slice(0, SESSIONS_MAX)
+      return kept.length > 0 ? Object.fromEntries(kept) : null
+    })
   } catch {
     // a session that comes back without it reads its cache as cold
   }
+}
+
+/**
+ * The main conversation was compacted at `at`: the cache it had is gone, the
+ * kept figures of the session too (a restart must not bring back the context
+ * from before), and the /context reading of it.
+ */
+async function markCompacted($: EngineInterface, mem: Mem, at: number): Promise<void> {
+  mem.lastCompactAt = at
+  await update($, facts, () => null)
+  await update($, compacted, () => at)
+  // The old conversation's reading goes; its window stays known. Dated at the compaction, so a reading
+  // that started before it and lands later is refused as older.
+  await update($, ctxinfo, old => (old ? { ...old, at, total: 0, categories: [], deferred: 0, buffer: 0, mcp: [] } : null))
+  await update($, warm, w => ({ ...w, warmUntil: 0 }))
+  await keepLast($, null)
+  // The reading of the conversation after it, so the band's context comes back at once.
+  await refreshContext($, true)
 }
 
 /** The facts a returning session left behind, if any. */
@@ -507,17 +600,23 @@ async function lastOf($: EngineInterface): Promise<CacheFacts | null> {
  * Compacts now, the same call /compact makes; says how it went. The engine skips
  * this plugin's own session.compact hook for its own call, so the reset is here.
  */
-async function compactNow($: EngineInterface, mem?: Mem): Promise<string> {
-  if (mem) mem.compactPending = false
+async function compactNow($: EngineInterface, mem: Mem, last = true): Promise<string> {
+  // A refused first try leaves the request pending, so the end of the turn tries once more.
+  const done = (ok: boolean) => {
+    if (ok || last) mem.compactPending = false
+  }
   try {
     const r = await $.session.compact()
-    if ('skip' in r && r.skip) return `Not compacted: ${r.skip}`
-    await update($, facts, () => null)
-    await update($, compacted, () => true)
-    await refreshContext($, true)
+    if ('skip' in r && r.skip) {
+      done(false)
+      return `Not compacted: ${r.skip}`
+    }
+    done(true)
+    await markCompacted($, mem, await $.clock.now())
     $.ui.invalidate('ui.render')
     return 'Compacted.'
   } catch (err) {
+    done(false)
     return `Not compacted: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`
   }
 }
@@ -597,7 +696,7 @@ function pingDelay({ view, now, w, ttl }: Snapshot): number | null {
 }
 
 /** When Keep Warm pings next: in how long, or why it will not (no known last message to count from, or past its window). */
-type PingPlan = { inMs: number } | { none: 'message' | 'window' }
+type PingPlan = { inMs: number } | { none: 'message' | 'window' | 'limit' }
 
 /**
  * The one rule the pane and the timer both follow. The window counts from the
@@ -607,6 +706,8 @@ type PingPlan = { inMs: number } | { none: 'message' | 'window' }
 function nextPing(s: Snapshot, cfg: Settings): PingPlan {
   const delay = pingDelay(s)
   if (delay === null || s.switched || !s.w.since) return { none: 'message' }
+  // Near a usage limit the last of it is the person's own: no pings spend it.
+  if (s.ls.some(l => (l.kind === 'five_hour' || l.kind === 'seven_day') && l.percentUsed >= PING_LIMIT_AT)) return { none: 'limit' }
   return s.now + delay - s.w.since > cfg.warmForMs ? { none: 'window' } : { inMs: delay }
 }
 
@@ -627,10 +728,11 @@ async function keepWarmTick($: EngineInterface, cfg: Settings, run: PingRun): Pr
   // The request this ping keeps warm: a main request that starts meanwhile is newer, and its facts stay.
   const heldAt = s.facts?.lastAt
   // The main conversation may have moved on while this tick was reading its state.
+  const at0 = await $.clock.now()
   if (cfg.ttl === 'auto') {
     const usage = await $.session.usage().catch(() => null)
     if (!usage) return
-    const fresh = usage.promptCache
+    const fresh = withPings(usage.promptCache, await read($, warm), at0)
     if (cache && !fresh) return
     if (fresh && (!fresh.isWarm || fresh.expiresAt !== expiresAt || fresh.ttl !== ttl)) return
   }
@@ -662,6 +764,8 @@ async function keepWarmTick($: EngineInterface, cfg: Settings, run: PingRun): Pr
       usd: s.usd == null || cost == null ? null : s.usd + cost,
       attempts: { ...attempts, retryAt: expiresAt },
       lastPingAt: at,
+      // A fork leaves the engine's expiry where it was: the band counts the ping's own.
+      warmUntil: isHit ? at + TTL_MS[ttl] : s.warmUntil,
       missed: s.missed + (isHit ? 0 : 1),
     }))
     if (!isHit) $.ui.toast('Vitals: Keep Warm found the cache already expired and switched itself off.')
@@ -876,7 +980,20 @@ async function answerCommand($: EngineInterface, e: CommandRunInput, cfg: Settin
     mem.compactPending = true
     try {
       $.clock.after(300, () => {
-        if (mem.compactPending) void compactNow($, mem).then(t => $.ui.toast(t))
+        // Refused here, it stays pending: the end of the turn tries again, or failing that one last try in a few seconds,
+        // and either says how it went.
+        if (mem.compactPending) {
+          void compactNow($, mem, false).then(t => {
+            if (!mem.compactPending) return $.ui.toast(t)
+            try {
+              $.clock.after(COMPACT_RETRY_MS, () => {
+                if (mem.compactPending) void compactNow($, mem).then(r => $.ui.toast(r))
+              })
+            } catch {
+              // no timer here: the end of the turn still tries
+            }
+          })
+        }
       })
     } catch {
       // no timer here: the end of the turn runs it
@@ -951,7 +1068,7 @@ export const register: Register = (on, options) => {
     guard: options.guard === 'confirm' || options.guard === 'warn' ? options.guard : 'off',
     warmDefault: options.keepWarm === 'on',
     warmForMs: WARM_FOR_MS[String(options.keepWarmFor)] ?? WARM_FOR_MS['2h']!,
-    band: fieldsOr(options.bandFields, BAND_DEFAULT),
+    band: bandOr(options.bandFields),
     line: fieldsOr(options.lineFields, LINE_DEFAULT),
     status: options.statusLine === 'on' || options.statusLine === 'off' ? options.statusLine : 'auto',
     reset: options.resetStyle === 'countdown' || options.resetStyle === 'clock' || options.resetStyle === 'both' ? options.resetStyle : 'auto',
@@ -967,21 +1084,33 @@ export const register: Register = (on, options) => {
     },
   }
   const run: PingRun = { busy: false }
-  const mem: Mem = { pinned: undefined, alfredAt: 0, token: null, tools: 0, compactPending: false, acked: null }
+  const mem: Mem = { pinned: undefined, alfredAt: 0, token: null, compactPending: false, acked: null, lastCompactAt: 0, alfredWarned: false }
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
-    const u = await $.session.usage()
+    // The command and the timer first: whatever fails below, /vitals and the band still work.
+    await $.command.register({
+      name: 'vitals',
+      description: 'Vitals: prompt cache, context and compaction, usage limits, account; Keep Warm, the cold send guard and which fields show',
+      argumentHint: ARGS,
+    }).catch(() => undefined)
+    $.clock.every(TICK_MS, () => {
+      $.ui.invalidate('ui.render')
+      void keepWarmTick($, cfg, run)
+      void refreshContext($)
+      void refreshLine($, cfg, mem)
+    })
+    const u = await $.session.usage().catch(() => null)
     // Before the first reply of a restart the API has reported no limits yet: the last known ones stay
     // (a passed reset reads as such), so a subscription is never mistaken for an API key and its 1h TTL kept.
-    const fresh = cleanLimits(u.rateLimits)
+    const fresh = cleanLimits(u?.rateLimits ?? [])
     if (fresh.length > 0) await update($, limits, () => fresh)
     else if ((await read($, limits)).length === 0) {
       // A new session shows the account's last known limits until its first reply brings fresh ones.
       const known = (await $.store.get(LIMITS_KEY).catch(() => undefined)) as Limit[] | undefined
       if (Array.isArray(known)) await update($, limits, () => cleanLimits(known))
     }
-    await update($, sessionUsd, () => u.cost?.usd ?? null)
+    await update($, sessionUsd, () => u?.cost?.usd ?? null)
     // A session that comes back (a restart of the app) knows when its last request started.
     if (!(await read($, facts))) {
       const kept = await lastOf($)
@@ -995,30 +1124,22 @@ export const register: Register = (on, options) => {
       if (lastAt) await update($, warm, w => (w.since ? w : { ...w, since: lastAt }))
     }
     void refreshContext($, true)
-    const root = repoRoot(await $.session.root())
-    const kept = (await $.store.get(repoKey(root))) as { guard?: unknown; warm?: unknown } | undefined
-    await update($, repo, () => ({ root, guard: flag(kept?.guard), warm: flag(kept?.warm) }))
-    await loadWho($, cfg, e.cwd)
+    const dir = await $.session.root().catch(() => null)
+    const root = dir ? repoRoot(dir) : null
+    const keptRepo = (root ? await $.store.get(repoKey(root)).catch(() => undefined) : undefined) as { guard?: unknown; warm?: unknown } | undefined
+    await update($, repo, () => ({ root, guard: flag(keptRepo?.guard), warm: flag(keptRepo?.warm) }))
     const stored = await $.store.get(LAYOUT_KEY).catch(() => undefined)
     await update($, layout, () => layoutOf(stored))
     if (await hasLineScript($)) {
       const tmp = ((await $.env.get('TMPDIR')) || '/tmp').replace(/\/+$/, '')
       mem.lineDir = `${tmp}/vitals`
     }
-    await $.command.register({
-      name: 'vitals',
-      description: 'Vitals: prompt cache, context and compaction, usage limits, account, timeline; Keep Warm, the cold send guard and which fields show',
-      argumentHint: ARGS,
-    })
-    $.clock.every(TICK_MS, () => {
-      $.ui.invalidate('ui.render')
-      void keepWarmTick($, cfg, run)
-      void refreshLine($, cfg, mem)
-    })
+    // The account, its e-mail and the git branch: read with short timeouts, and a failure leaves them out.
+    await loadWho($, cfg, e.cwd).catch(() => undefined)
     await refreshLine($, cfg, mem)
     void sendAlfred($, cfg, mem, true)
     return r
-  })
+  }).catch(($, e, next) => next(e)) // a meter that fails to start never holds up the session
 
   on('session.measure', async ($, e, next) => {
     if (e.changed.includes('rateLimits')) {
@@ -1030,9 +1151,11 @@ export const register: Register = (on, options) => {
       const total = e.cost.usd
       await update($, sessionUsd, () => total)
     }
-    if (e.changed.includes('context') && e.context.window) {
+    if (e.context.window) {
       const window = e.context.window
-      await update($, facts, f => (f ? { ...f, window } : f))
+      await update($, facts, f => (f && f.window !== window ? { ...f, window } : f))
+      const had = await read($, ctxinfo)
+      if (had && had.live !== window) void refreshContext($, true)
     }
     void sendAlfred($, cfg, mem, e.changed.includes('rateLimits'))
     if (e.changed.includes('promptCache')) $.ui.invalidate('ui.render')
@@ -1040,12 +1163,19 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // A /config change of auto-compact or its window (the menu, another plugin) shows at once, not at the next reading.
+  on('config.set', async ($, e, next) => {
+    const r = await next(e)
+    if (/compact|context|model/i.test(e.key)) {
+      await refreshContext($, true)
+      $.ui.invalidate('ui.render')
+    }
+    return r
+  }).catch(($, e, next) => next(e)) // reading the context never holds up a setting
+
   // The permission mode rides on every classic hook input: the latest one wins.
   on('classic.UserPromptSubmit', async ($, e, next) => {
     await seeMode($, cfg, mem, e.permission_mode)
-    mem.tools = 0
-    const entry = promptEntry(e.prompt, e.source, await $.clock.now())
-    if (entry) await remember($, entry)
     return next(e)
   }).catch(($, e, next) => next(e)) // reading the mode never holds up a prompt
   on('classic.Stop', async ($, e, next) => {
@@ -1066,14 +1196,19 @@ export const register: Register = (on, options) => {
     mem.acked = null
     if (e.source === 'clear') {
       await update($, facts, () => null)
-      await update($, compacted, () => false)
-      await update($, timeline, () => [])
+      await update($, compacted, () => null)
       await update($, stats, () => EMPTY_STATS)
       await update($, resumed, () => null)
       await update($, engine, g => ({ ...g, switchedTo: null }))
+      await update($, warm, w => ({ ...w, warmUntil: 0 }))
+      await keepLast($, null)
     } else if (e.source === 'compact') {
-      await update($, facts, () => null)
-      await update($, compacted, () => true)
+      // This can arrive after the first reply to the summary: a request that started since the compaction
+      // already wrote its cache, and its figures stay.
+      // session.compact (or Vitals' own compaction) already marked this one, and a reply since may have
+      // cleared it: the notice marks a compaction only when nothing else did.
+      if (!mem.lastCompactAt) await markCompacted($, mem, await $.clock.now())
+      mem.lastCompactAt = 0
       await update($, engine, g => ({ ...g, switchedTo: null }))
       await update($, resumed, () => null)
     } else if ((e.source === 'resume' || e.source === 'fork') && typeof e.seconds_since_last_response === 'number') {
@@ -1083,6 +1218,7 @@ export const register: Register = (on, options) => {
       const ctx = typeof e.context_tokens === 'number' ? e.context_tokens : (u.context.tokens ?? 0)
       const model = typeof e.model === 'string' ? e.model : await $.session.model()
       await update($, facts, f => ({ lastAt, ctx, window: u.context.window, model, effort: f?.effort ?? null }))
+      await update($, compacted, () => null)
       await update($, engine, g => ({ ...g, switchedTo: null }))
       await update($, warm, w => ({ ...w, since: lastAt, streak: 0 }))
     }
@@ -1104,9 +1240,7 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     // The summary is the next request's whole prefix: writing it is no cold write.
     if (!e.agentId && e.trigger !== 'precompute' && !('skip' in r && r.skip)) {
-      await update($, facts, () => null)
-      await update($, compacted, () => true)
-      void refreshContext($, true)
+      await markCompacted($, mem, await $.clock.now())
     }
     return r
   }).catch(($, e, next) => next(e)) // a failed reset never holds up a compaction
@@ -1141,34 +1275,29 @@ export const register: Register = (on, options) => {
       last: { at: startedAt, ...req, model, usd: cost },
     }))
     // The next request re-sends this prompt and this answer, on this model.
-    const known = (await read($, facts))?.window
-    const window = known || usage?.context.window || 0
+    const window = usage?.context.window || (await read($, facts))?.window || 0
     const kept: CacheFacts = { lastAt: startedAt, ctx: prompt + u.output_tokens, window, model, effort: e.effort ?? null }
     await update($, facts, () => kept)
-    await update($, compacted, () => false)
+    await update($, compacted, () => null)
     void keepLast($, kept)
     await update($, engine, g => (g.switchedTo ? { ...g, switchedTo: null } : g))
     await update($, warm, w => ({ ...w, since: startedAt, streak: 0 }))
     return r
   })
 
-  // Tools the main thread ran this turn, for the timeline.
-  on('tool.call', async ($, e, next) => {
-    if (!(e as { agentId?: string }).agentId) mem.tools += 1
-    return next(e)
-  }).catch(($, e, next) => next(e)) // counting never holds up a tool
-
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
     if (e.agentId) return r
-    const said = firstLine(typeof e.answer === 'string' && e.answer ? e.answer : typeof r?.text === 'string' ? r.text : '')
-    await remember($, { at: await $.clock.now(), who: 'claude', text: e.isAborted ? 'Stopped' : said || null, ms: e.durationMs, tools: mem.tools })
+    // A reply to the summary wrote its cache: the compaction is over for the band.
+    const at = await read($, compacted)
+    const f = await read($, facts)
+    if (at != null && f && f.lastAt >= at) await update($, compacted, () => null)
     if (mem.compactPending) $.ui.toast(await compactNow($, mem))
     void refreshContext($)
     const u = await $.session.usage()
     if (u.context.window) {
       const window = u.context.window
-      await update($, facts, f => (f && !f.window ? { ...f, window } : f))
+      await update($, facts, f => (f && f.window !== window ? { ...f, window } : f))
     }
     const s = await snapshot($, cfg)
     if ([...bandFields(s, cfg), ...lineFields(s, cfg)].includes('branch')) {
@@ -1188,7 +1317,10 @@ export const register: Register = (on, options) => {
     const guard = guardModeOf((await read($, holds)) ?? (await read($, repo)).guard, cfg)
     if (guard === 'off') return next(e)
     const kind = e.origin?.kind
-    if (kind && kind !== 'composer' && kind !== 'bridge') return next(e)
+    // A person's own message: typed at the terminal, through Remote Control, or in the desktop app, whose
+    // prompts come through the SDK host. A plain `claude -p` run is SDK too, and draws on no surface.
+    if (kind && kind !== 'composer' && kind !== 'bridge' && kind !== 'sdk') return next(e)
+    if (kind === 'sdk' && (await $.session.surfaces().catch(() => [])).length === 0) return next(e)
     if (e.command || e.text.trimStart().startsWith('/')) return next(e)
     // The same reading the band shows, so a session Vitals joined late (no facts of its own yet) is guarded too.
     // Right after a compaction the next request writes the summary, which is no cold re-write.
@@ -1227,8 +1359,8 @@ export const register: Register = (on, options) => {
       if (!pieces) continue
       const isLimit = f === '5h' || f === '7d' || f === 'spend'
       // The plan's main limit stays in the band as long as the cache state does.
-      // Shorter: the context as its share alone, a limit without its reset time.
-      const short = f === 'context' && pieces.length === 3 ? [pieces[0]!, pieces[2]!] : isLimit && pieces.length > 2 ? pieces.slice(0, 2) : undefined
+      // Shorter: a limit without its reset time.
+      const short = isLimit && pieces.length > 2 ? pieces.slice(0, 2) : undefined
       segs.push({ key: f, prio: isLimit && !hasMain ? 1 : PRIO[f], pieces, short })
       if (isLimit) hasMain = true
     }
@@ -1327,7 +1459,7 @@ export const register: Register = (on, options) => {
       </Row>
     )
 
-    const byTab: Record<PaneTab, RenderChildren[]> = { now: [], context: [], cost: [], timeline: [], settings: [] }
+    const byTab: Record<PaneTab, RenderChildren[]> = { now: [], context: [], cost: [], settings: [] }
     const put = (t: PaneTab, card: RenderChildren) => byTab[t].push(card)
     const effort = effortLabel(view.effort)
     const where = statusWhere(snap, cfg)
@@ -1518,6 +1650,8 @@ export const register: Register = (on, options) => {
                 ? `In ${dur(ping.inMs)}${pingUsd != null ? `, about ${usd(pingUsd)}` : ''}`
                 : ping.none === 'window'
                   ? 'None, the cache is let go after this window'
+                  : ping.none === 'limit'
+                    ? `None while a usage limit is at ${PING_LIMIT_AT}% or more: the rest is yours`
                   : 'After your next message'}
             </Text>
           </Row>
@@ -1657,7 +1791,7 @@ export const register: Register = (on, options) => {
     const share = snap.share
     const autoAt = snap.autoAt
     const ctxTokens = view.state !== 'none' ? view.ctx : (snap.live.tokens ?? 0)
-    const ctxWindow = (view.state !== 'none' && view.window) || snap.live.window || info?.window || 0
+    const ctxWindow = snap.live.window
     put('context',
       <Card
         k="ctx"
@@ -1698,7 +1832,7 @@ export const register: Register = (on, options) => {
       </Card>,
     )
     if (info && info.categories.length > 0) {
-      const whole = ctxWindow || info.window || 0
+      const whole = ctxWindow
       const usedSum = info.categories.reduce((n, c) => n + c.tokens, 0)
       put('context',
         <Card k="ctx-parts" title="What Fills It" note={<Text dimColor>{`${tok(usedSum)} in the window, estimated as /context`}</Text>}>
@@ -1753,45 +1887,6 @@ export const register: Register = (on, options) => {
       </Card>,
     )
 
-    // Timeline: when each message went and how long each reply took.
-    const tl = await read($, timeline)
-    put('timeline',
-      <Card k="timeline" title="Timeline" note={<Text dimColor>{(n => `${n} ${n === 1 ? 'message' : 'messages'} from you`)(tl.filter(x => x.who === 'you').length)}</Text>} first>
-        {tl.length === 0 ? (
-          <Text dimColor>Nothing yet. Each message you send and each reply shows here with its time.</Text>
-        ) : (
-          // The newest first. A gap that let the cache go cold stands under the message that paid for it.
-          tl.map((x, i) => ({ x, gap: i > 0 && x.who !== 'claude' ? x.at - tl[i - 1]!.at : 0 })).slice(-TIMELINE_SHOWN).reverse().flatMap(({ x, gap }) => {
-            const rows: RenderChildren[] = []
-            const clock = stampOf(x.at, now, me.tzMin)
-            rows.push(
-              <Row k={`tl-${x.at}-${x.who}`} label={clock} width={clock.length > 5 ? 10 : 6}>
-                {x.who === 'claude' ? (
-                  <Box flexDirection="column">
-                    <Text wrap="wrap">
-                      <Text bold>Claude</Text>
-                      <Text dimColor>{`${x.ms != null ? `${dot}took ${dur(x.ms)}` : ''}${x.tools ? `${dot}${x.tools} ${x.tools === 1 ? 'tool' : 'tools'}` : ''}`}</Text>
-                    </Text>
-                    {x.text ? <Text dimColor wrap="wrap">{plain(x.text)}</Text> : null}
-                  </Box>
-                ) : (
-                  <Box flexDirection="column">
-                    <Text wrap="wrap">
-                      <Text bold color={x.who === 'you' ? undefined : 'suggestion'}>{WHO_NAME[x.who] ?? 'You'}</Text>
-                      {x.from ? <Text dimColor>{`${dot}${x.from}`}</Text> : null}
-                    </Text>
-                    {x.text ? <Text dimColor={x.who !== 'you'} wrap="wrap">{plain(x.text)}</Text> : null}
-                  </Box>
-                )}
-              </Row>,
-            )
-            if (gap > TTL_MS[ttl]) rows.push(<Text key={`gap-${x.at}`} color="error" size="footnote" wrap="wrap">{`${dur(gap)} idle before it, the cache had gone cold`}</Text>)
-            return rows
-          })
-        )}
-      </Card>,
-    )
-
     const current = await read($, tab)
     const tabs = (
       <Box key="tabs" flexDirection="row" columnGap={1} marginBottom={1} flexWrap="wrap">
@@ -1800,7 +1895,7 @@ export const register: Register = (on, options) => {
         ))}
       </Box>
     )
-    return <Box flexDirection="column">{tabs}{byTab[current]}</Box>
+    return <Box flexDirection="column">{tabs}{byTab[current] ?? byTab.now}</Box>
   })
 }
 

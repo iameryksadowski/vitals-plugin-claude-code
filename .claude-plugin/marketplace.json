@@ -10,7 +10,7 @@
       "name": "vitals",
       "displayName": "Vitals",
       "source": "./",
-      "description": "The session's vitals in one row above the prompt and a pane: prompt cache, next message cost, account and usage limits, context and when to compact, a timeline. Terminal and desktop app. By Eryk Sadowski.",
+      "description": "The session's vitals in one row above the prompt and a pane: prompt cache, next message cost, account and usage limits, context and when to compact. Terminal and desktop app. By Eryk Sadowski.",
       "author": {
         "name": "Eryk Sadowski",
         "url": "https://eryksadowski.com"
